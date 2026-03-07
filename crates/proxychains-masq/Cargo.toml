@@ -2,6 +2,14 @@
 name = "proxychains-masq"
 version = "0.1.0"
 edition = "2021"
+description = "TUN-based proxy chain engine — routes TCP flows through SOCKS4/5, HTTP CONNECT, and HTTPS CONNECT proxy chains via a userspace network stack."
+license = "GPL-3.0-only"
+repository = "https://codeberg.org/f01c33/proxychains-tun"
+homepage = "https://codeberg.org/f01c33/proxychains-tun"
+documentation = "https://docs.rs/proxychains-masq"
+keywords = ["proxy", "socks5", "proxychains", "tun", "networking"]
+categories = ["network-programming", "asynchronous"]
+readme = "../../README.md"
 
 [dependencies]
 anyhow = "1"
