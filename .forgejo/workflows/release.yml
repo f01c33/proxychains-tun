@@ -36,13 +36,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install Zig
+        uses: https://codeberg.org/mlugg/setup-zig@v2
+        with:
+          version: latest
+          use-cache: false
+
       # cargo-zigbuild uses Zig as the cross-linker, enabling true static musl
       # builds for any LLVM-supported target without a per-target sysroot.
       - name: Install cargo-zigbuild
         run: cargo install cargo-zigbuild
-
-      - name: Install Zig
-        run: python3 -m pip install ziglang --quiet
 
       - name: Build
         run: |
