@@ -42,7 +42,7 @@ jobs:
         run: cargo install cargo-zigbuild
 
       - name: Install Zig
-        run: pip install ziglang --quiet
+        run: python3 -m pip install ziglang --quiet
 
       - name: Build
         run: |
