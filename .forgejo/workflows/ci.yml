@@ -15,8 +15,6 @@ jobs:
         with:
           components: clippy, rustfmt
 
-      - uses: https://github.com/Swatinem/rust-cache@v2
-
       - run: cargo fmt --check
       - run: cargo clippy --locked -- -D warnings
       - run: cargo test --locked

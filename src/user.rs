@@ -69,6 +69,7 @@ mod tests {
     /// Spawns a child in a fresh user namespace, calls the helpers, then reads
     /// back `/proc/self/uid_map` to verify the mapping was written correctly.
     #[test]
+    #[ignore = "requires unprivileged user namespaces (CLONE_NEWUSER); run with --ignored on a host that permits them"]
     fn test_uid_gid_mapping() {
         let outer_uid = Uid::current();
         let outer_gid = Gid::current();

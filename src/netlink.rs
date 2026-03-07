@@ -259,6 +259,7 @@ mod tests {
     /// `ip tuntap` command, then uses the netlink helpers to assign an address
     /// and bring the interface up.  The child process exits 0 on success.
     #[test]
+    #[ignore = "requires unprivileged user namespaces (CLONE_NEWUSER); run with --ignored on a host that permits them"]
     fn test_netlink_configure_tun() {
         let uid = Uid::current();
         let gid = Gid::current();

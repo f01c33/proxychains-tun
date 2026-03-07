@@ -61,6 +61,7 @@ mod tests {
     ///
     /// Runs inside a disposable user+mount namespace so the host is unaffected.
     #[test]
+    #[ignore = "requires unprivileged user namespaces (CLONE_NEWUSER); run with --ignored on a host that permits them"]
     fn test_mount_namespace_private() {
         let uid = Uid::current();
         let gid = Gid::current();
