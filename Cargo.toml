@@ -1,0 +1,39 @@
+[workspace]
+members = [".", "crates/proxychains-masq"]
+resolver = "2"
+
+[package]
+name = "proxychains-tun"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "proxychains-tun"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+caps = "0.5"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+netlink-packet-core = "0.8"
+netlink-packet-route = "0.29"
+netlink-sys = "0.8"
+nix = { version = "0.29", features = ["sched", "process", "fs", "mount", "user"] }
+proxychains-masq = { path = "crates/proxychains-masq" }
+sendfd = "0.4"
+smoltcp = { version = "0.11", features = ["async"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+sendfd = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = true
+opt-level = "s"
