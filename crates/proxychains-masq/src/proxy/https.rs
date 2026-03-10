@@ -7,7 +7,10 @@
 //!   for corporate proxies that present self-signed or internal-CA certificates.  Use the
 //!   `https_insecure` proxy type and ensure you trust the proxy host by other means.
 
-use std::{net::IpAddr, sync::{Arc, OnceLock}};
+use std::{
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{bail, Context, Result};
 use rustls::{

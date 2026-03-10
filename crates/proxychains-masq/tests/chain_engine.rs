@@ -136,8 +136,16 @@ async fn test_dynamic_chain_slides_past_dead_anchor() {
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"mid");
     // Window [dead, proxy_a] failed at TCP → slid to [proxy_a, proxy_c]
-    assert_eq!(a_hits.load(Ordering::SeqCst), 1, "proxy_a used as first hop of winning window");
-    assert_eq!(c_hits.load(Ordering::SeqCst), 1, "proxy_c used as second hop of winning window");
+    assert_eq!(
+        a_hits.load(Ordering::SeqCst),
+        1,
+        "proxy_a used as first hop of winning window"
+    );
+    assert_eq!(
+        c_hits.load(Ordering::SeqCst),
+        1,
+        "proxy_c used as second hop of winning window"
+    );
 }
 
 // T-20

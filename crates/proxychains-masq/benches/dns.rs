@@ -110,8 +110,12 @@ fn bench_is_fake_ip(c: &mut Criterion) {
     let real: IpAddr = "8.8.8.8".parse().unwrap();
 
     let mut group = c.benchmark_group("is_fake_ip");
-    group.bench_function("fake", |b| b.iter(|| black_box(map.is_fake_ip(black_box(fake)))));
-    group.bench_function("real", |b| b.iter(|| black_box(map.is_fake_ip(black_box(real)))));
+    group.bench_function("fake", |b| {
+        b.iter(|| black_box(map.is_fake_ip(black_box(fake))))
+    });
+    group.bench_function("real", |b| {
+        b.iter(|| black_box(map.is_fake_ip(black_box(real))))
+    });
     group.finish();
 }
 

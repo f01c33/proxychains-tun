@@ -53,18 +53,14 @@ fn bench_live_proxy_refs(c: &mut Criterion) {
 
     for n in [1usize, 10, 100] {
         // threshold = 0: skip the RwLock entirely, return iter().collect().
-        group.bench_with_input(
-            BenchmarkId::new("threshold_disabled", n),
-            &n,
-            |b, &n| {
-                let engine = ChainEngine::new(ChainConfig {
-                    proxies: make_proxies(n),
-                    proxy_dead_threshold: 0,
-                    ..ChainConfig::default()
-                });
-                b.iter(|| black_box(engine.live_proxy_refs()))
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("threshold_disabled", n), &n, |b, &n| {
+            let engine = ChainEngine::new(ChainConfig {
+                proxies: make_proxies(n),
+                proxy_dead_threshold: 0,
+                ..ChainConfig::default()
+            });
+            b.iter(|| black_box(engine.live_proxy_refs()))
+        });
 
         // threshold = 3, no failures: acquires read lock, filters (all pass).
         group.bench_with_input(BenchmarkId::new("all_live", n), &n, |b, &n| {
@@ -277,8 +273,9 @@ fn bench_round_robin_selection(c: &mut Criterion) {
                 // up to the async TCP connect.
                 let pool = engine.live_proxy_refs();
                 let offset = engine.rr_peek_offset() % pool.len();
-                let selected: Vec<&ProxyEntry> =
-                    (0..chain_len).map(|i| pool[(offset + i) % pool.len()]).collect();
+                let selected: Vec<&ProxyEntry> = (0..chain_len)
+                    .map(|i| pool[(offset + i) % pool.len()])
+                    .collect();
                 black_box(selected)
             })
         });

@@ -214,7 +214,10 @@ impl ChainEngine {
         let mut last_err = anyhow::anyhow!("all proxies unreachable");
         for anchor in 0..refs.len() {
             let window = &refs[anchor..];
-            match self.try_proxy_chain(window, target.clone(), "dynamic").await {
+            match self
+                .try_proxy_chain(window, target.clone(), "dynamic")
+                .await
+            {
                 Ok(s) => return Ok(s),
                 Err(e) => last_err = e,
             }
@@ -399,7 +402,8 @@ impl ChainEngine {
                 eprintln!(" <--socket error or timeout!");
                 tracing::debug!(
                     "{label} tcp connect to {}:{} failed: {e:#}",
-                    window[0].addr, window[0].port
+                    window[0].addr,
+                    window[0].port
                 );
                 self.record_failure(window[0]);
                 return Err(e);
@@ -446,7 +450,6 @@ impl ChainEngine {
         };
         Ok(Box::new(stream))
     }
-
 }
 
 fn ipv6_match(a: Ipv6Addr, b: Ipv6Addr, prefix: u8) -> bool {
@@ -485,8 +488,15 @@ async fn handshake(
         ProxyType::Socks5 => socks5::connect(stream, &next_target, user, pass).await,
         ProxyType::Http => http::connect(stream, &next_target, user, pass).await,
         ProxyType::Https => {
-            https::connect(stream, &next_target, user, pass, prev_proxy.addr, tls_skip_verify)
-                .await
+            https::connect(
+                stream,
+                &next_target,
+                user,
+                pass,
+                prev_proxy.addr,
+                tls_skip_verify,
+            )
+            .await
         }
         ProxyType::Raw => raw::connect(stream, &next_target).await,
     }
@@ -508,7 +518,14 @@ async fn chain_from(
         // Print the next hop before attempting the handshake to reach it.
         eprint!(" - {}:{}", window[i + 1].addr, window[i + 1].port);
         let _ = std::io::stderr().flush();
-        match handshake(stream, window[i], hop_target(window[i + 1]), tls_skip_verify).await {
+        match handshake(
+            stream,
+            window[i],
+            hop_target(window[i + 1]),
+            tls_skip_verify,
+        )
+        .await
+        {
             Ok(s) => stream = s,
             Err(e) => {
                 eprintln!(" <--socket error or timeout!");
