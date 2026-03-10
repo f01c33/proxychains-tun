@@ -36,6 +36,28 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # Cache the compiled cargo-zigbuild binary so subsequent runs skip
+      # recompilation (~3-5 min saved). Key includes runner OS only; bump
+      # "v1" suffix to force a rebuild when a new cargo-zigbuild version is wanted.
+      - name: Cache cargo-zigbuild
+        id: cache-zigbuild
+        uses: https://github.com/actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: cargo-zigbuild-${{ runner.os }}-v1
+
+      # Cache the cargo package registry to avoid re-downloading dependencies.
+      - name: Cache cargo registry
+        uses: https://github.com/actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-registry-
+
       - name: Install Zig
         uses: https://codeberg.org/mlugg/setup-zig@v2
         with:
@@ -45,6 +67,7 @@ jobs:
       # cargo-zigbuild uses Zig as the cross-linker, enabling true static musl
       # builds for any LLVM-supported target without a per-target sysroot.
       - name: Install cargo-zigbuild
+        if: steps.cache-zigbuild.outputs.cache-hit != 'true'
         run: cargo install cargo-zigbuild
 
       - name: Build

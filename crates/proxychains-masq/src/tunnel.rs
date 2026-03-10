@@ -19,14 +19,16 @@
 
 use std::{
     collections::HashMap,
+    fs::File,
+    io::{Read, Write},
     net::{IpAddr, Ipv4Addr},
-    os::unix::io::RawFd,
+    os::unix::io::AsRawFd,
     sync::Arc,
     thread,
 };
 
 use anyhow::{Context, Result};
-use libc;
+use rand::{rngs::OsRng, RngCore};
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{wait as phy_wait, Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -157,10 +159,10 @@ impl ProxyChainTunnel {
 
     /// Spawn the blocking poll loop on a new OS thread and return immediately.
     ///
-    /// The returned [`thread::JoinHandle`] can be used to detect if the loop
-    /// exits unexpectedly.
-    pub fn spawn(self, tun_fd: RawFd, rt: Handle) -> thread::JoinHandle<Result<()>> {
-        thread::spawn(move || poll_loop(self.config, tun_fd, rt))
+    /// `tun_file` must be a `File` wrapping the TUN device fd with `O_NONBLOCK` set.
+    /// The returned [`thread::JoinHandle`] can be used to detect if the loop exits unexpectedly.
+    pub fn spawn(self, tun_file: File, rt: Handle) -> thread::JoinHandle<Result<()>> {
+        thread::spawn(move || poll_loop(self.config, tun_file, rt))
     }
 
     /// Run the tunnel loop on an async task, blocking the current async context
@@ -172,12 +174,12 @@ impl ProxyChainTunnel {
     /// # Errors
     ///
     /// Propagates any error returned by the poll loop.
-    pub async fn run(self, tun_fd: RawFd) -> Result<()> {
+    pub async fn run(self, tun_file: File) -> Result<()> {
         let rt = Handle::current();
         let config = self.config;
         // `std::thread::spawn` (rather than `spawn_blocking`) so the non-Send
         // smoltcp state never needs to be moved between threads.
-        let join = thread::spawn(move || poll_loop(config, tun_fd, rt));
+        let join = thread::spawn(move || poll_loop(config, tun_file, rt));
         tokio::task::spawn_blocking(move || join.join())
             .await
             .context("tunnel thread panicked")?
@@ -195,14 +197,19 @@ const SOCKET_BUF: usize = 64 * 1024;
 /// Maximum time to wait on the TUN fd between smoltcp polls.
 const MAX_POLL_WAIT_MS: u64 = 5;
 
-fn poll_loop(config: TunnelConfig, tun_fd: RawFd, rt: Handle) -> Result<()> {
+fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()> {
     let mtu = 1500usize;
+
+    // Raw fd value used only for smoltcp's `phy_wait` (a thin `select(2)` wrapper
+    // that needs the underlying integer).  All actual I/O goes through `tun_file`.
+    let tun_raw_fd = tun_file.as_raw_fd();
 
     // ── smoltcp setup ──────────────────────────────────────────────────────
     let mut device = IpDevice::new(mtu);
 
     let mut iface_cfg = Config::new(HardwareAddress::Ip);
-    iface_cfg.random_seed = 0xdeadbeef;
+    // Randomise the seed so TCP ISNs are unpredictable on every run.
+    iface_cfg.random_seed = OsRng.next_u64();
     let mut iface = Interface::new(iface_cfg, &mut device, SmolInstant::now());
     // Accept packets for any destination IP, not just the interface's own IP.
     iface.set_any_ip(true);
@@ -237,27 +244,21 @@ fn poll_loop(config: TunnelConfig, tun_fd: RawFd, rt: Handle) -> Result<()> {
         let delay = iface
             .poll_delay(SmolInstant::now(), &sockets)
             .map(|d| d.min(SmolDuration::from_millis(MAX_POLL_WAIT_MS)));
-        phy_wait(tun_fd, delay).ok();
+        phy_wait(tun_raw_fd, delay).ok();
 
         // ── 2. Read one packet from the TUN fd (non-blocking) ──────────────
-        // The fd must have O_NONBLOCK set before this loop is entered.
-        // SAFETY: `tun_fd` is a valid open fd and `read_buf` is a mutable slice.
-        let maybe_packet = {
-            let n = unsafe { libc::read(tun_fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
-            if n > 0 {
-                Some(read_buf[..n as usize].to_vec())
-            } else {
-                None
-            }
+        // O_NONBLOCK is set on the fd; when no packet is available, `read`
+        // returns `WouldBlock` which the `_` arm below treats as no data.
+        let maybe_packet = match tun_file.read(&mut read_buf) {
+            Ok(n) if n > 0 => Some(read_buf[..n].to_vec()),
+            _ => None,
         };
 
         if let Some(pkt) = maybe_packet {
             // Intercept DNS queries before smoltcp sees them.
             if let Some(dns_ip) = dns_ip {
                 if let Some(resp) = try_handle_dns(&pkt, dns_ip, &dns_map) {
-                    unsafe {
-                        libc::write(tun_fd, resp.as_ptr().cast(), resp.len());
-                    }
+                    let _ = tun_file.write_all(&resp);
                     // Skip smoltcp for this packet — it's been handled.
                     continue;
                 }
@@ -296,10 +297,7 @@ fn poll_loop(config: TunnelConfig, tun_fd: RawFd, rt: Handle) -> Result<()> {
 
         // ── 4. Write smoltcp output packets back to the TUN fd ─────────────
         for pkt in device.tx.drain(..) {
-            // SAFETY: `tun_fd` is valid and `pkt` is a well-formed IP packet.
-            unsafe {
-                libc::write(tun_fd, pkt.as_ptr().cast(), pkt.len());
-            }
+            let _ = tun_file.write_all(&pkt);
         }
 
         // ── 5. Promote pending sockets that finished the handshake ─────────

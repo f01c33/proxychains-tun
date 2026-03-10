@@ -1,13 +1,17 @@
 use std::{
+    collections::HashMap,
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        RwLock,
+    },
     time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
 use rand::{rngs::OsRng, seq::SliceRandom};
 use tokio::{net::TcpStream, time::timeout};
-use tracing::info;
 
 use crate::proxy::{http, https, raw, socks4, socks5, BoxStream, Target};
 
@@ -26,8 +30,8 @@ pub enum ProxyType {
     Socks4,
     Socks5,
     Http,
-    /// HTTP CONNECT over TLS; certificate validation is skipped so that
-    /// self-signed corporate proxy certs are accepted.
+    /// HTTP CONNECT over TLS.  Whether to verify the proxy certificate is
+    /// controlled by [`ChainConfig::tls_skip_verify`].
     Https,
     Raw,
 }
@@ -67,9 +71,25 @@ pub struct ChainConfig {
     pub chain_type: ChainType,
     /// Number of proxies to use per connection (for Random / RoundRobin).
     pub chain_len: usize,
+    /// How many times to retry with a new chain selection after total failure.
+    ///
+    /// Only applies to `Random` and `RoundRobin` chains, which select a subset
+    /// of proxies each attempt.  `Strict` and `Dynamic` already try every proxy
+    /// in the list, so retrying would repeat the same sequence.
+    pub chain_retries: usize,
     pub connect_timeout: Duration,
     pub localnets: Vec<LocalNet>,
     pub dnats: Vec<DnatRule>,
+    /// When `true`, TLS certificate validation is skipped for all HTTPS proxies.
+    ///
+    /// Controlled by the `--tls-skip-verify` CLI flag.  Defaults to `false`.
+    pub tls_skip_verify: bool,
+    /// Number of failures before a proxy is excluded from chain selection.
+    ///
+    /// A proxy that fails (TCP connect or protocol handshake) this many times
+    /// across all connections is marked dead and skipped.  Set to `0` to
+    /// disable the dead-proxy filter entirely.  Default: 3.
+    pub proxy_dead_threshold: usize,
 }
 
 impl Default for ChainConfig {
@@ -78,9 +98,12 @@ impl Default for ChainConfig {
             proxies: Vec::new(),
             chain_type: ChainType::Dynamic,
             chain_len: 1,
+            chain_retries: 3,
             connect_timeout: Duration::from_secs(10),
             localnets: Vec::new(),
             dnats: Vec::new(),
+            tls_skip_verify: false,
+            proxy_dead_threshold: 3,
         }
     }
 }
@@ -92,6 +115,9 @@ pub struct ChainEngine {
     config: ChainConfig,
     /// Shared offset for round-robin mode.
     rr_offset: AtomicUsize,
+    /// Cumulative failure counts keyed by `(addr, port)`.  Once a proxy
+    /// reaches `config.proxy_dead_threshold`, it is excluded from selection.
+    failure_counts: RwLock<HashMap<(IpAddr, u16), usize>>,
 }
 
 impl ChainEngine {
@@ -100,13 +126,26 @@ impl ChainEngine {
         ChainEngine {
             config,
             rr_offset: AtomicUsize::new(0),
+            failure_counts: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Return the current round-robin offset without advancing it.
+    ///
+    /// Useful for inspection and benchmarking; the value may change
+    /// concurrently and is only a snapshot.
+    pub fn rr_peek_offset(&self) -> usize {
+        self.rr_offset.load(Ordering::Relaxed)
     }
 
     /// Open a connection to `target` through the proxy chain.
     ///
     /// If the target matches a `localnet` rule, a direct connection is made.
     /// DNAT rewrites are applied before localnet and proxy selection.
+    ///
+    /// For `Random` and `RoundRobin` chains, the selection is retried up to
+    /// `chain_retries` additional times (with a fresh random/rotating slice
+    /// each attempt) before giving up.
     ///
     /// Returns a [`BoxStream`] so that TLS-wrapped hops (HTTPS proxies) and
     /// plain TCP hops share the same return type.
@@ -117,154 +156,113 @@ impl ChainEngine {
             return self.direct_connect(&target).await;
         }
 
-        match self.config.chain_type {
-            ChainType::Strict => self.connect_strict(target).await,
-            ChainType::Dynamic => self.connect_dynamic(target).await,
-            ChainType::Random => self.connect_random(target).await,
-            ChainType::RoundRobin => self.connect_round_robin(target).await,
+        // Strict / Dynamic iterate all proxies internally, so a second attempt
+        // would repeat the same sequence — no benefit.
+        let max_attempts = match self.config.chain_type {
+            ChainType::Strict | ChainType::Dynamic => 1,
+            ChainType::Random | ChainType::RoundRobin => 1 + self.config.chain_retries,
+        };
+
+        let mut last_err = anyhow::anyhow!("no proxies configured");
+        for attempt in 0..max_attempts {
+            let result = match self.config.chain_type {
+                ChainType::Strict => self.connect_strict(target.clone()).await,
+                ChainType::Dynamic => self.connect_dynamic(target.clone()).await,
+                ChainType::Random => self.connect_random(target.clone()).await,
+                ChainType::RoundRobin => self.connect_round_robin(target.clone()).await,
+            };
+            match result {
+                Ok(s) => return Ok(s),
+                Err(e) => {
+                    if attempt + 1 < max_attempts {
+                        tracing::debug!(
+                            "chain attempt {} failed ({e:#}), retrying with new selection",
+                            attempt + 1
+                        );
+                    }
+                    last_err = e;
+                }
+            }
         }
+        Err(last_err)
     }
 
     // ── Chain modes ───────────────────────────────────────────────────────────
-    //
-    // All four modes use the same anchor-advance strategy via `chain_proxies`:
-    // each proxy in the (mode-specific) selection is tried as the chain entry
-    // point in order; if the TCP connect or any subsequent handshake fails, the
-    // anchor advances to the next candidate.  This skips broken proxies in all
-    // modes without risking infinite loops.
 
     async fn connect_strict(&self, target: Target) -> Result<BoxStream> {
+        // All proxies must be online — bypass the dead-proxy pre-filter so that
+        // a historically-marked proxy is still attempted (and causes failure if
+        // it truly is down).
         let refs: Vec<&ProxyEntry> = self.config.proxies.iter().collect();
         if refs.is_empty() {
             bail!("strict_chain: no proxies configured");
         }
-        self.chain_proxies(&refs, target, "strict")
+        // Single fixed attempt through every proxy in order — no fallback.
+        self.try_proxy_chain(&refs, target, "strict")
             .await
             .context("strict_chain")
     }
 
     async fn connect_dynamic(&self, target: Target) -> Result<BoxStream> {
-        let refs: Vec<&ProxyEntry> = self.config.proxies.iter().collect();
+        let refs = self.live_proxy_refs();
         if refs.is_empty() {
             bail!("dynamic_chain: no proxies configured");
         }
-        self.chain_proxies(&refs, target, "dynamic")
-            .await
-            .context("dynamic_chain")
+        // All live proxies are chained in order.  When the first-hop TCP connect
+        // fails the anchor advances by one, skipping that dead proxy while keeping
+        // every remaining proxy in the chain.  At least one proxy must be reachable.
+        let mut last_err = anyhow::anyhow!("all proxies unreachable");
+        for anchor in 0..refs.len() {
+            let window = &refs[anchor..];
+            match self.try_proxy_chain(window, target.clone(), "dynamic").await {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err).context("dynamic_chain")
     }
 
     async fn connect_random(&self, target: Target) -> Result<BoxStream> {
         let chain_len = self.config.chain_len.max(1);
-        let proxies = &self.config.proxies;
-        if proxies.len() < chain_len {
+        let pool = self.live_proxy_refs();
+        if pool.len() < chain_len {
             bail!(
-                "random_chain: need {chain_len} proxies, only {} available",
-                proxies.len()
+                "random_chain: need {chain_len} proxies, only {} available (live)",
+                pool.len()
             );
         }
         // OsRng reads directly from the OS entropy source (getrandom) on every
         // call, guaranteeing different selections across runs and across
         // connections within a run.  It is also Send, so the future remains
         // Send without any drop-before-await gymnastics.
-        let mut selected: Vec<&ProxyEntry> = proxies.iter().collect();
+        let mut selected = pool;
         selected.shuffle(&mut OsRng);
         selected.truncate(chain_len);
-        self.chain_proxies(&selected, target, "random")
+        self.try_proxy_chain(&selected, target, "random")
             .await
             .context("random_chain")
     }
 
     async fn connect_round_robin(&self, target: Target) -> Result<BoxStream> {
         let chain_len = self.config.chain_len.max(1);
-        let proxies = &self.config.proxies;
-        if proxies.is_empty() {
+        let pool = self.live_proxy_refs();
+        if pool.is_empty() {
             bail!("round_robin_chain: no proxies");
         }
-        let n = proxies.len();
+        let n = pool.len();
         let offset = self.rr_offset.fetch_add(chain_len, Ordering::SeqCst) % n;
-        let selected: Vec<&ProxyEntry> =
-            (0..chain_len).map(|i| &proxies[(offset + i) % n]).collect();
-        self.chain_proxies(&selected, target, "round-robin")
+        let selected: Vec<&ProxyEntry> = (0..chain_len).map(|i| pool[(offset + i) % n]).collect();
+        self.try_proxy_chain(&selected, target, "round-robin")
             .await
             .context("round_robin_chain")
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /// Build a proxy chain from a pre-selected proxy slice, skipping broken hops.
+    /// Apply DNAT rewrite rules to `target`.
     ///
-    /// Tries each proxy in `proxies` as the chain anchor in order.  If the TCP
-    /// connect succeeds but a downstream handshake fails, the anchor advances so
-    /// the same dead proxy is never retried as an entry point (guaranteeing
-    /// termination in O(n) attempts).  Succeeds as long as at least one proxy
-    /// in the slice can reach the target.
-    ///
-    /// On success logs the chain path at `info` level:
-    /// `|<label>-chain| proxy1:port → proxy2:port → target OK`
-    async fn chain_proxies(
-        &self,
-        proxies: &[&ProxyEntry],
-        target: Target,
-        label: &str,
-    ) -> Result<BoxStream> {
-        if proxies.is_empty() {
-            bail!("chain_proxies: empty proxy list");
-        }
-        for (anchor, proxy) in proxies.iter().enumerate() {
-            let stream = match self.tcp_connect(proxy.addr, proxy.port).await {
-                Ok(s) => s,
-                Err(_) => continue, // anchor unreachable; try the next one
-            };
-            match chain_from(stream, anchor, proxies, target.clone()).await {
-                Ok(s) => {
-                    // Log the successful chain path so the user can see which
-                    // proxies were actually used (matching proxychains-ng style).
-                    let hops = proxies[anchor..]
-                        .iter()
-                        .map(|p| format!("{}:{}", p.addr, p.port))
-                        .collect::<Vec<_>>()
-                        .join(" → ");
-                    info!("|{label}-chain| {hops} → {target}");
-                    return Ok(s);
-                }
-                Err(_) => continue, // dead intermediate hop; advance anchor
-            }
-        }
-        bail!("chain_proxies: all proxies are unreachable")
-    }
-
-    async fn tcp_connect(&self, addr: IpAddr, port: u16) -> Result<BoxStream> {
-        let stream = timeout(
-            self.config.connect_timeout,
-            TcpStream::connect((addr, port)),
-        )
-        .await
-        .context("tcp connect timed out")?
-        .context("tcp connect failed")?;
-        Ok(Box::new(stream))
-    }
-
-    async fn direct_connect(&self, target: &Target) -> Result<BoxStream> {
-        let stream = match target {
-            Target::Ip(ip, port) => timeout(
-                self.config.connect_timeout,
-                TcpStream::connect((*ip, *port)),
-            )
-            .await
-            .context("direct connect timed out")?
-            .context("direct connect failed")?,
-            Target::Host(h, p) => timeout(
-                self.config.connect_timeout,
-                TcpStream::connect(format!("{h}:{p}").as_str()),
-            )
-            .await
-            .context("direct connect timed out")?
-            .context("direct connect failed")?,
-        };
-        Ok(Box::new(stream))
-    }
-
-    fn apply_dnat(&self, target: Target) -> Target {
+    /// Returns the rewritten target, or `target` unchanged if no rule matches.
+    pub fn apply_dnat(&self, target: Target) -> Target {
         if let Target::Ip(IpAddr::V4(ip), port) = &target {
             for rule in &self.config.dnats {
                 if rule.orig_addr == *ip {
@@ -281,7 +279,11 @@ impl ChainEngine {
         target
     }
 
-    fn is_localnet(&self, target: &Target) -> bool {
+    /// Check whether `target` matches any localnet exclusion rule.
+    ///
+    /// Returns `true` when the connection should bypass the proxy chain and
+    /// connect directly.
+    pub fn is_localnet(&self, target: &Target) -> bool {
         let (ip, port) = match target {
             Target::Ip(ip, p) => (Some(*ip), *p),
             Target::Host(_, p) => (None, *p),
@@ -317,6 +319,134 @@ impl ChainEngine {
         }
         false
     }
+
+    /// Return references to all proxies that have not been marked dead.
+    ///
+    /// Falls back to the full proxy list if every proxy is dead, so that
+    /// callers always have at least one candidate to try.
+    pub fn live_proxy_refs(&self) -> Vec<&ProxyEntry> {
+        let threshold = self.config.proxy_dead_threshold;
+        if threshold == 0 {
+            return self.config.proxies.iter().collect();
+        }
+        let counts = self
+            .failure_counts
+            .read()
+            .expect("failure_counts RwLock poisoned");
+        let live: Vec<&ProxyEntry> = self
+            .config
+            .proxies
+            .iter()
+            .filter(|p| counts.get(&(p.addr, p.port)).copied().unwrap_or(0) < threshold)
+            .collect();
+        if live.is_empty() {
+            // All proxies exceeded the threshold; reset by returning the full list
+            // so the engine can keep working rather than silently failing forever.
+            tracing::debug!("all proxies marked dead — using full list as fallback");
+            self.config.proxies.iter().collect()
+        } else {
+            live
+        }
+    }
+
+    /// Increment the failure counter for `proxy`.  No-op when `proxy_dead_threshold == 0`.
+    ///
+    /// Callers may use this to pre-populate the dead-proxy state (e.g. from
+    /// persistent storage between process restarts) or to manually evict a
+    /// known-bad proxy.
+    pub fn record_failure(&self, proxy: &ProxyEntry) {
+        if self.config.proxy_dead_threshold == 0 {
+            return;
+        }
+        let mut counts = self
+            .failure_counts
+            .write()
+            .expect("failure_counts RwLock poisoned");
+        *counts.entry((proxy.addr, proxy.port)).or_insert(0) += 1;
+        let new_count = counts[&(proxy.addr, proxy.port)];
+        if new_count >= self.config.proxy_dead_threshold {
+            tracing::debug!(
+                "proxy {}:{} marked dead after {new_count} failures",
+                proxy.addr,
+                proxy.port
+            );
+        }
+    }
+
+    /// Attempt a single proxy chain through a pre-selected `window` of proxies.
+    ///
+    /// Prints each hop to stderr immediately before attempting it, so the user
+    /// sees incremental progress in real time.  On failure the error marker is
+    /// appended to the same line before the newline is flushed.
+    async fn try_proxy_chain(
+        &self,
+        window: &[&ProxyEntry],
+        target: Target,
+        label: &str,
+    ) -> Result<BoxStream> {
+        debug_assert!(!window.is_empty());
+
+        // Print label and first hop before the TCP connect attempt.
+        eprint!(
+            "[proxychains-tun] {label} - {}:{}",
+            window[0].addr, window[0].port
+        );
+        let _ = std::io::stderr().flush();
+
+        let stream = match self.tcp_connect(window[0].addr, window[0].port).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(" <--socket error or timeout!");
+                tracing::debug!(
+                    "{label} tcp connect to {}:{} failed: {e:#}",
+                    window[0].addr, window[0].port
+                );
+                self.record_failure(window[0]);
+                return Err(e);
+            }
+        };
+
+        match chain_from(stream, window, target, self.config.tls_skip_verify).await {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                tracing::debug!("{label} handshake error: {e:#}");
+                self.record_failure(window[0]);
+                Err(e)
+            }
+        }
+    }
+
+    async fn tcp_connect(&self, addr: IpAddr, port: u16) -> Result<BoxStream> {
+        let stream = timeout(
+            self.config.connect_timeout,
+            TcpStream::connect((addr, port)),
+        )
+        .await
+        .context("tcp connect timed out")?
+        .context("tcp connect failed")?;
+        Ok(Box::new(stream))
+    }
+
+    async fn direct_connect(&self, target: &Target) -> Result<BoxStream> {
+        let stream = match target {
+            Target::Ip(ip, port) => timeout(
+                self.config.connect_timeout,
+                TcpStream::connect((*ip, *port)),
+            )
+            .await
+            .context("direct connect timed out")?
+            .context("direct connect failed")?,
+            Target::Host(h, p) => timeout(
+                self.config.connect_timeout,
+                TcpStream::connect(format!("{h}:{p}").as_str()),
+            )
+            .await
+            .context("direct connect timed out")?
+            .context("direct connect failed")?,
+        };
+        Ok(Box::new(stream))
+    }
+
 }
 
 fn ipv6_match(a: Ipv6Addr, b: Ipv6Addr, prefix: u8) -> bool {
@@ -346,6 +476,7 @@ async fn handshake(
     stream: BoxStream,
     prev_proxy: &ProxyEntry,
     next_target: Target,
+    tls_skip_verify: bool,
 ) -> Result<BoxStream> {
     let user = prev_proxy.username.as_deref();
     let pass = prev_proxy.password.as_deref();
@@ -353,29 +484,50 @@ async fn handshake(
         ProxyType::Socks4 => socks4::connect(stream, &next_target, user).await,
         ProxyType::Socks5 => socks5::connect(stream, &next_target, user, pass).await,
         ProxyType::Http => http::connect(stream, &next_target, user, pass).await,
-        ProxyType::Https => https::connect(stream, &next_target, user, pass, prev_proxy.addr).await,
+        ProxyType::Https => {
+            https::connect(stream, &next_target, user, pass, prev_proxy.addr, tls_skip_verify)
+                .await
+        }
         ProxyType::Raw => raw::connect(stream, &next_target).await,
     }
 }
 
-/// Drive the proxy chain from `proxies[anchor]` outward to `target`.
+/// Drive a pre-selected proxy window to `target`.
 ///
-/// The caller has already opened a TCP connection to `proxies[anchor]`.  This
-/// function issues CONNECT handshakes for each subsequent hop and finally for
-/// `target`, returning the fully-tunneled stream on success.
-///
-/// Returns `Err` on the first failed handshake so that `chain_proxies` can
-/// advance the anchor and retry from the next proxy.
+/// `window[0]` is already TCP-connected and its address was printed by the
+/// caller.  This function prints each subsequent hop to stderr *before*
+/// attempting the handshake, then appends `OK` or `<--socket error or
+/// timeout!` and a newline once the outcome is known.
 async fn chain_from(
     mut stream: BoxStream,
-    anchor: usize,
-    proxies: &[&ProxyEntry],
+    window: &[&ProxyEntry],
     target: Target,
+    tls_skip_verify: bool,
 ) -> Result<BoxStream> {
-    // Issue CONNECT for each intermediate hop: anchor → anchor+1 → … → last.
-    for i in anchor..proxies.len() - 1 {
-        stream = handshake(stream, proxies[i], hop_target(proxies[i + 1])).await?;
+    for i in 0..window.len() - 1 {
+        // Print the next hop before attempting the handshake to reach it.
+        eprint!(" - {}:{}", window[i + 1].addr, window[i + 1].port);
+        let _ = std::io::stderr().flush();
+        match handshake(stream, window[i], hop_target(window[i + 1]), tls_skip_verify).await {
+            Ok(s) => stream = s,
+            Err(e) => {
+                eprintln!(" <--socket error or timeout!");
+                return Err(e);
+            }
+        }
     }
-    // Final handshake: last proxy in the slice → target.
-    handshake(stream, proxies[proxies.len() - 1], target).await
+
+    // Final handshake: the last proxy connects us to the actual target.
+    eprint!(" - {target}");
+    let _ = std::io::stderr().flush();
+    match handshake(stream, window[window.len() - 1], target, tls_skip_verify).await {
+        Ok(s) => {
+            eprintln!(" OK");
+            Ok(s)
+        }
+        Err(e) => {
+            eprintln!(" <--socket error or timeout!");
+            Err(e)
+        }
+    }
 }

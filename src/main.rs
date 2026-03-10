@@ -5,7 +5,7 @@ mod user;
 
 use std::{
     net::Ipv4Addr,
-    os::unix::{io::AsRawFd, net::UnixDatagram},
+    os::unix::{io::AsRawFd, io::FromRawFd, net::UnixDatagram},
     path::PathBuf,
     time::Duration,
 };
@@ -52,6 +52,13 @@ struct Args {
     #[arg(short = 'l', long = "log-level", default_value = "warn")]
     log_level: String,
 
+    /// Skip TLS certificate verification for HTTPS proxies.
+    ///
+    /// Use only when the proxy presents a self-signed or internal-CA certificate
+    /// and you trust the proxy host and network path by other means.
+    #[arg(short = 'k', long = "tls-skip-verify")]
+    tls_skip_verify: bool,
+
     /// Command and arguments to run inside the isolated network namespace.
     #[arg(trailing_var_arg = true, required = true)]
     cmd: Vec<String>,
@@ -74,7 +81,7 @@ fn main() -> Result<()> {
         cfg.proxies.len()
     );
 
-    let chain_config = to_chain_config(&cfg);
+    let chain_config = to_chain_config(&cfg, args.tls_skip_verify);
     let dns_map = DnsMap::new(cfg.dns_subnet);
 
     // Write a throwaway resolv.conf pointing to our intercept IP.
@@ -124,17 +131,26 @@ fn main() -> Result<()> {
     parent_sock
         .recv_with_fd(&mut dummy, &mut raw_fds)
         .context("recv_with_fd failed — child may have crashed during setup")?;
-    let tun_fd = raw_fds[0];
-    anyhow::ensure!(tun_fd >= 0, "received invalid TUN fd from child");
-    debug!("received TUN fd {} from child", tun_fd);
+    anyhow::ensure!(raw_fds[0] >= 0, "received invalid TUN fd from child");
 
-    // The smoltcp poll loop uses blocking I/O with a timeout; set O_NONBLOCK
-    // so `libc::read` on the TUN fd returns EAGAIN instead of blocking.
-    // SAFETY: `tun_fd` is a valid open fd just received from the child.
-    unsafe {
-        let flags = libc::fcntl(tun_fd, libc::F_GETFL);
-        libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    // Set O_NONBLOCK so reads return immediately when no packet is available.
+    // nix::fcntl::fcntl is a safe function; no unsafe block needed here.
+    {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let current = OFlag::from_bits_truncate(
+            fcntl(raw_fds[0], FcntlArg::F_GETFL).context("fcntl F_GETFL on TUN fd")?,
+        );
+        fcntl(raw_fds[0], FcntlArg::F_SETFL(current | OFlag::O_NONBLOCK))
+            .context("fcntl F_SETFL O_NONBLOCK on TUN fd")?;
     }
+
+    // Convert the raw fd to an owned `File`.  This is the single unsafe boundary
+    // in the program: we assert that `raw_fds[0]` is a valid, exclusively-owned fd
+    // that was just duplicated into our process by `recv_with_fd`.
+    // SAFETY: `raw_fds[0]` is a fresh fd received from the child via sendfd.
+    //         We have exclusive ownership and are responsible for closing it.
+    let tun_file = unsafe { std::fs::File::from_raw_fd(raw_fds[0]) };
+    debug!("received TUN fd from child");
 
     let tunnel_config = TunnelConfig {
         chain: chain_config,
@@ -150,7 +166,7 @@ fn main() -> Result<()> {
         .context("failed to build Tokio runtime")?;
 
     let tunnel = ProxyChainTunnel::new(tunnel_config);
-    let _tunnel_thread = tunnel.spawn(tun_fd, rt.handle().clone());
+    let _tunnel_thread = tunnel.spawn(tun_file, rt.handle().clone());
 
     // Tell the child the tunnel is ready; it will now exec the target program.
     parent_sock
@@ -265,7 +281,7 @@ fn child_setup(
 // ─── Config conversion ────────────────────────────────────────────────────────
 
 /// Convert a parsed `proxychains.conf` into the chain engine's [`ChainConfig`].
-fn to_chain_config(cfg: &config::Config) -> ChainConfig {
+fn to_chain_config(cfg: &config::Config, tls_skip_verify: bool) -> ChainConfig {
     let proxies = cfg
         .proxies
         .iter()
@@ -311,9 +327,12 @@ fn to_chain_config(cfg: &config::Config) -> ChainConfig {
         proxies,
         chain_type,
         chain_len: cfg.chain_len,
+        chain_retries: cfg.chain_retries,
         connect_timeout: Duration::from_millis(cfg.connect_timeout_ms),
         localnets,
         dnats,
+        tls_skip_verify,
+        proxy_dead_threshold: cfg.proxy_dead_threshold,
     }
 }
 

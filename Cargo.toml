@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "proxychains-tun"
-version = "0.1.0"
+version = "0.1.5"
 edition = "2021"
 
 [[bin]]
@@ -15,7 +15,6 @@ path = "src/main.rs"
 anyhow = "1"
 caps = "0.5"
 clap = { version = "4", features = ["derive"] }
-libc = "0.2"
 netlink-packet-core = "0.8"
 netlink-packet-route = "0.29"
 netlink-sys = "0.8"
@@ -38,3 +37,7 @@ tokio = { version = "1", features = ["full"] }
 lto = true
 opt-level = "s"
 strip = true
+
+[profile.bench]
+opt-level = 3
+lto = false

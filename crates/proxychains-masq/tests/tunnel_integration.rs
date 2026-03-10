@@ -14,12 +14,10 @@
 mod helpers;
 
 use std::{
-    os::unix::{io::AsRawFd, net::UnixDatagram},
+    os::unix::{io::AsRawFd, io::FromRawFd, net::UnixDatagram},
     sync::{atomic::AtomicU32, Arc},
     time::Duration,
 };
-
-use libc;
 
 use nix::{
     sched::CloneFlags,
@@ -186,15 +184,16 @@ fn run_tunnel_test(fake_hostname: &str) -> WaitStatus {
     parent_sock
         .recv_with_fd(&mut dummy, &mut raw_fds)
         .expect("recv_with_fd");
-    let tun_fd = raw_fds[0];
-    assert!(tun_fd >= 0, "received valid TUN fd from child");
+    assert!(raw_fds[0] >= 0, "received valid TUN fd from child");
 
-    // Set O_NONBLOCK on the TUN fd so the smoltcp poll loop doesn't block.
-    // SAFETY: standard fcntl usage on a valid fd.
-    unsafe {
-        let flags = libc::fcntl(tun_fd, libc::F_GETFL);
-        libc::fcntl(tun_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    // Set O_NONBLOCK so the smoltcp poll loop doesn't block.
+    {
+        use nix::fcntl::{fcntl, FcntlArg, OFlag};
+        let current = OFlag::from_bits_truncate(fcntl(raw_fds[0], FcntlArg::F_GETFL).unwrap());
+        fcntl(raw_fds[0], FcntlArg::F_SETFL(current | OFlag::O_NONBLOCK)).unwrap();
     }
+    // SAFETY: `raw_fds[0]` is a fresh fd received via sendfd; we have exclusive ownership.
+    let tun_file = unsafe { std::fs::File::from_raw_fd(raw_fds[0]) };
 
     // DnsMap: 100.0.0.1 → fake_hostname
     // 100.x.x.x is unicast (not multicast like 100.x.x.x) so the kernel will
@@ -214,9 +213,12 @@ fn run_tunnel_test(fake_hostname: &str) -> WaitStatus {
                 password: None,
             }],
             chain_len: 1,
+            chain_retries: 3,
             connect_timeout: Duration::from_secs(8),
             localnets: vec![],
             dnats: vec![],
+            tls_skip_verify: false,
+            proxy_dead_threshold: 0,
         },
         dns_map,
         tun_ip: "10.99.0.2".parse().unwrap(), // smoltcp side of the /30
@@ -225,7 +227,7 @@ fn run_tunnel_test(fake_hostname: &str) -> WaitStatus {
     };
 
     let tunnel = ProxyChainTunnel::new(config);
-    let _thread = tunnel.spawn(tun_fd, rt.handle().clone());
+    let _thread = tunnel.spawn(tun_file, rt.handle().clone());
 
     // Signal the child: tunnel is ready, go ahead and connect.
     parent_sock.send(&[1u8]).unwrap();

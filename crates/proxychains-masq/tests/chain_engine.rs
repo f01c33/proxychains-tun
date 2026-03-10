@@ -101,16 +101,15 @@ async fn test_dynamic_chain_skips_dead() {
     assert_eq!(b_hits.load(Ordering::SeqCst), 1);
 }
 
-// T-19b: dead intermediate proxy (handshake fails mid-chain, not just TCP connect)
+// T-19b: dead first-hop causes anchor to advance; remaining proxies form the chain.
 //
-// Layout: [proxy_a(alive)] -> [proxy_b(dead port)] -> [proxy_c(alive)] -> echo
+// Layout: [dead_x, proxy_a(alive), proxy_c(alive)]
 //
-// proxy_a can be reached via TCP.  When asked to CONNECT to proxy_b, proxy_a
-// fails (no listener on proxy_b) and drops the connection.  The chain engine
-// must advance the anchor past proxy_a and proxy_b to proxy_c and succeed —
-// rather than infinitely retrying proxy_a → proxy_b.
+// Anchor 0: [dead_x, proxy_a, proxy_c] — TCP connect to dead_x fails → advance anchor.
+// Anchor 1: [proxy_a, proxy_c] — proxy_a reachable, proxy_a CONNECTs to proxy_c,
+// proxy_c CONNECTs to echo → success.  Both proxy_a and proxy_c are used.
 #[tokio::test]
-async fn test_dynamic_chain_skips_dead_intermediate() {
+async fn test_dynamic_chain_slides_past_dead_anchor() {
     let (echo_port, _) = echo_server().await;
 
     let a_hits = Arc::new(AtomicU32::new(0));
@@ -118,12 +117,12 @@ async fn test_dynamic_chain_skips_dead_intermediate() {
     let (_, proxy_a) = make_proxy(a_hits.clone()).await;
     let (_, proxy_c) = make_proxy(c_hits.clone()).await;
 
-    // proxy_b has no listener; any CONNECT to it through proxy_a will fail.
-    let dead_proxy_b = socks5_proxy(Ipv4Addr::LOCALHOST, 19995);
+    let dead_x = socks5_proxy(Ipv4Addr::LOCALHOST, 19995);
 
     let engine = ChainEngine::new(ChainConfig {
-        proxies: vec![proxy_a, dead_proxy_b, proxy_c],
+        proxies: vec![dead_x, proxy_a, proxy_c],
         chain_type: ChainType::Dynamic,
+        chain_len: 2,
         ..Default::default()
     });
 
@@ -136,8 +135,9 @@ async fn test_dynamic_chain_skips_dead_intermediate() {
     let mut buf = [0u8; 3];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"mid");
-    // proxy_c must have been used as the surviving anchor
-    assert_eq!(c_hits.load(Ordering::SeqCst), 1);
+    // Window [dead, proxy_a] failed at TCP → slid to [proxy_a, proxy_c]
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1, "proxy_a used as first hop of winning window");
+    assert_eq!(c_hits.load(Ordering::SeqCst), 1, "proxy_c used as second hop of winning window");
 }
 
 // T-20

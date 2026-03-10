@@ -297,6 +297,7 @@ async fn test_https_connect_no_auth() {
         None,
         None,
         "127.0.0.1".parse().unwrap(),
+        true, // test proxy uses a self-signed certificate
     )
     .await
     .unwrap();
@@ -320,6 +321,7 @@ async fn test_https_connect_basic_auth() {
         Some("user"),
         Some("pass"),
         "127.0.0.1".parse().unwrap(),
+        true, // test proxy uses a self-signed certificate
     )
     .await
     .unwrap();

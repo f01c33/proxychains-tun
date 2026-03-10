@@ -22,8 +22,8 @@ pub enum ProxyType {
     Socks4,
     Socks5,
     Http,
-    /// HTTP CONNECT over TLS — certificate validation is intentionally skipped
-    /// to support self-signed and internal-CA certificates.
+    /// HTTP CONNECT over TLS.  Certificate verification is controlled by the
+    /// `--tls-skip-verify` CLI flag at runtime.
     Https,
     Raw,
 }
@@ -74,6 +74,12 @@ pub struct Config {
     pub chain_type: ChainType,
     /// Number of proxies to use for random/round-robin chains.
     pub chain_len: usize,
+    /// How many additional attempts to make with a fresh proxy selection when
+    /// all proxies in a random or round-robin chain fail.  Default: 3.
+    pub chain_retries: usize,
+    /// Number of consecutive failures before a proxy is excluded from chain
+    /// selection.  Set to `0` to disable.  Default: 3.
+    pub proxy_dead_threshold: usize,
     pub proxies: Vec<ProxyEntry>,
     /// Subnet for fake DNS IPs (0–255, default 224).
     pub dns_subnet: u8,
@@ -89,6 +95,8 @@ impl Default for Config {
         Config {
             chain_type: ChainType::Dynamic,
             chain_len: 1,
+            chain_retries: 3,
+            proxy_dead_threshold: 3,
             proxies: Vec::new(),
             dns_subnet: 224,
             connect_timeout_ms: 10_000,
@@ -164,6 +172,24 @@ pub fn parse_str(input: &str) -> Result<Config> {
             if cfg.chain_len == 0 {
                 cfg.chain_len = 1;
             }
+        }
+        // — Chain retries ———————————————————————
+        else if line.starts_with("chain_retries") {
+            let val = after_eq(line)
+                .with_context(|| format!("line {}: missing '=' in chain_retries", lineno + 1))?;
+            cfg.chain_retries = val
+                .trim()
+                .parse::<usize>()
+                .with_context(|| format!("line {}: invalid chain_retries value", lineno + 1))?;
+        }
+        // — Dead proxy threshold ————————————————
+        else if line.starts_with("proxy_dead_threshold") {
+            let val = after_eq(line).with_context(|| {
+                format!("line {}: missing '=' in proxy_dead_threshold", lineno + 1)
+            })?;
+            cfg.proxy_dead_threshold = val.trim().parse::<usize>().with_context(|| {
+                format!("line {}: invalid proxy_dead_threshold value", lineno + 1)
+            })?;
         }
         // — DNS ————————————————————————————————
         else if line == "proxy_dns" || line == "proxy_dns_old" {
