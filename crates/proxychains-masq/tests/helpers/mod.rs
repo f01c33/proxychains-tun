@@ -847,33 +847,17 @@ pub async fn vless_server(uuid: &str, hits: Arc<AtomicU32>) -> u16 {
     port
 }
 
-/// A minimal VMess server using MD5 authentication (deprecated but matches client implementation).
+/// A minimal VMess server using AEAD authentication (modern format).
 ///
-/// VMess MD5 Authentication Protocol:
-/// 1. Client sends 16-byte auth token: HMAC-MD5(UUID, timestamp_8bytes_be)
-/// 2. Client sends AES-128-CFB encrypted header (no length prefix)
-/// 3. Server validates auth token within ±30 seconds of timestamp
-/// 4. Server decrypts header and extracts target address
-/// 5. Server connects to target and relays data
-///
-/// Encrypted Header Structure (before encryption):
-/// | 1 | 16 | 16 | 1 | 1 | 4 bits | 4 bits | 1 | 1 | 2 | 1 | N | P | 4 |
-/// |Ver| IV | Key| V |Opt|  P     |  Sec   |Rsv|Cmd|Port| T | A |Pad| F |
-///
-/// - Ver: Version (0x01)
-/// - IV: Data encryption IV (16 bytes, random)
-/// - Key: Data encryption Key (16 bytes, random)
-/// - V: Response auth (1 byte, random)
-/// - Opt: Options (1 byte, 0x01 = standard format)
-/// - P: Padding length (4 bits, 0-15)
-/// - Sec: Security type (4 bits, 0x01 = AES-128-CFB legacy)
-/// - Rsv: Reserved (1 byte, 0x00)
-/// - Cmd: Command (1 byte, 0x01 = TCP)
-/// - Port: Target port (2 bytes, big-endian)
-/// - T: Address type (1 byte: 0x01=IPv4, 0x02=Domain, 0x03=IPv6)
-/// - A: Address (4/1+len/16 bytes)
-/// - Pad: Padding (P bytes, random)
-/// - F: FNV1a hash (4 bytes, big-endian, hash of all preceding bytes)
+/// VMess AEAD Authentication Protocol:
+/// 1. Client sends 16-byte EAuID: AES-ECB encrypted (timestamp(8) + rand(4) + CRC32(4))
+/// 2. Client sends 18-byte ALen: AES-GCM encrypted header length (2 bytes + 16 byte tag)
+/// 3. Client sends 8-byte Nonce for AEAD
+/// 4. Client sends AHeader: AES-GCM encrypted header (variable + 16 byte tag)
+/// 5. Server decrypts EAuID, validates CRC and timestamp
+/// 6. Server decrypts ALen to get header length
+/// 7. Server decrypts AHeader to get target address
+/// 8. Server connects to target and relays data
 pub async fn vmess_server(uuid_str: &str, hits: Arc<AtomicU32>) -> u16 {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -889,7 +873,7 @@ pub async fn vmess_server(uuid_str: &str, hits: Arc<AtomicU32>) -> u16 {
         bytes
     };
 
-    let key = {
+    let cmd_key = {
         use md5::Digest;
         let mut hasher = md5::Md5::new();
         hasher.update(&uuid_bytes);
@@ -901,108 +885,90 @@ pub async fn vmess_server(uuid_str: &str, hits: Arc<AtomicU32>) -> u16 {
 
     tokio::spawn(async move {
         loop {
-            let (mut client, _) = listener.accept().await.unwrap();
+            let (client, _) = listener.accept().await.unwrap();
             hits.fetch_add(1, Ordering::SeqCst);
-            let uuid_bytes = uuid_bytes;
-            let key = key;
+            let cmd_key = cmd_key;
             tokio::spawn(async move {
                 let mut client = client;
 
-                let mut token_buf = [0u8; 16];
-                if client.read_exact(&mut token_buf).await.is_err() {
+                let mut eauid = [0u8; 16];
+                if client.read_exact(&mut eauid).await.is_err() {
                     return;
                 }
 
-                let base_timestamp = SystemTime::now()
+                let mut enc_len = [0u8; 18];
+                if client.read_exact(&mut enc_len).await.is_err() {
+                    return;
+                }
+
+                let mut nonce = [0u8; 8];
+                if client.read_exact(&mut nonce).await.is_err() {
+                    return;
+                }
+
+                let auth_key = kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
+                let auth_key: [u8; 16] = auth_key[..16].try_into().unwrap();
+
+                let auth_id_plain = aes_ecb_decrypt_block(&eauid, &auth_key);
+
+                if auth_id_plain.len() < 16 {
+                    return;
+                }
+
+                let ts_bytes: [u8; 8] = auth_id_plain[..8].try_into().unwrap();
+                let timestamp = u64::from_be_bytes(ts_bytes);
+
+                let expected_crc = crc32fast::hash(&auth_id_plain[..12]);
+                let got_crc = u32::from_be_bytes(auth_id_plain[12..16].try_into().unwrap());
+                if expected_crc != got_crc {
+                    return;
+                }
+
+                let base_ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_secs();
+                let ts_diff = (timestamp as i64 - base_ts as i64).abs();
+                if ts_diff > 120 {
+                    return;
+                }
 
-                let mut found_timestamp: Option<u64> = None;
-                for ts_offset in -30i64..=30i64 {
-                    let ts = (base_timestamp as i64 + ts_offset) as u64;
-                    let ts_be = ts.to_be_bytes();
-                    let mut expected_token = [0u8; 16];
+                let length_key = kdf(&cmd_key, &[b"VMess Header AEAD Key_Length", &eauid, &nonce]);
+                let length_nonce = kdf(
+                    &cmd_key,
+                    &[b"VMess Header AEAD Nonce_Length", &eauid, &nonce],
+                );
+
+                let header_len =
+                    match aes_gcm_decrypt(&enc_len, &eauid, &length_key[..16], &length_nonce[..12])
                     {
-                        use hmac::{Hmac, Mac};
-                        type HmacMd5 = Hmac<md5::Md5>;
-                        let mut mac = HmacMd5::new_from_slice(&uuid_bytes).unwrap();
-                        mac.update(&ts_be);
-                        expected_token.copy_from_slice(&mac.finalize().into_bytes());
-                    }
-                    if token_buf == expected_token {
-                        found_timestamp = Some(ts);
-                        break;
-                    }
-                }
+                        Ok(v) => u16::from_be_bytes([v[0], v[1]]) as usize,
+                        Err(_) => return,
+                    };
 
-                let timestamp = match found_timestamp {
-                    Some(ts) => ts,
-                    None => return,
-                };
-                let ts_be = timestamp.to_be_bytes();
+                let header_key = kdf(&cmd_key, &[b"VMess Header AEAD Key", &eauid, &nonce]);
+                let header_nonce = kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &eauid, &nonce]);
 
-                let iv = {
-                    use md5::Digest;
-                    let mut hasher = md5::Md5::new();
-                    hasher.update(ts_be);
-                    hasher.update(ts_be);
-                    hasher.update(ts_be);
-                    hasher.update(ts_be);
-                    let mut iv = [0u8; 16];
-                    iv.copy_from_slice(&hasher.finalize());
-                    iv
-                };
-
-                let min_header_size = 49;
-                let mut encrypted_header = vec![0u8; 128];
-                let mut total_read = 0;
-
-                while total_read < min_header_size {
-                    match client.read(&mut encrypted_header[total_read..]).await {
-                        Ok(0) => {
-                            eprintln!("[vmess server] connection closed while reading header, got {} bytes", total_read);
-                            return;
-                        }
-                        Ok(n) => total_read += n,
-                        Err(e) => {
-                            eprintln!("[vmess server] error reading header: {}", e);
-                            return;
-                        }
-                    }
-                }
-
-                let decrypted = aes_cfb_decrypt(&encrypted_header[..total_read], &key, &iv);
-
-                if decrypted.len() < 49 || decrypted[0] != 0x01 {
-                    eprintln!(
-                        "[vmess server] invalid header: len={}, version={:#x}",
-                        decrypted.len(),
-                        decrypted.get(0).copied().unwrap_or(0)
-                    );
+                let mut enc_header = vec![0u8; header_len + 16];
+                if client.read_exact(&mut enc_header).await.is_err() {
                     return;
                 }
 
-                let padding_len = (decrypted[50] >> 4) as usize;
-                let header_end = 49 + padding_len + 4;
+                let decrypted = match aes_gcm_decrypt(
+                    &enc_header,
+                    &eauid,
+                    &header_key[..16],
+                    &header_nonce[..12],
+                ) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
 
-                if total_read < header_end {
-                    while total_read < header_end {
-                        match client.read(&mut encrypted_header[total_read..]).await {
-                            Ok(0) => return,
-                            Ok(n) => total_read += n,
-                            Err(_) => return,
-                        }
-                    }
-                }
-
-                let decrypted = aes_cfb_decrypt(&encrypted_header[..total_read], &key, &iv);
-
-                if decrypted.len() < 38 || decrypted[0] != 0x01 {
+                if decrypted.len() < 39 || decrypted[0] != 0x01 {
                     return;
                 }
 
-                let mut offset = 1 + 16 + 16 + 1 + 1 + 1 + 1;
+                let mut offset = 1 + 16 + 16 + 1 + 1 + 1 + 1 + 1;
                 if offset + 2 > decrypted.len() {
                     return;
                 }
@@ -1042,16 +1008,9 @@ pub async fn vmess_server(uuid_str: &str, hits: Arc<AtomicU32>) -> u16 {
                         if offset + 16 > decrypted.len() {
                             return;
                         }
-                        let ip = &decrypted[offset..offset + 16];
-                        let a = u16::from_be_bytes([ip[0], ip[1]]);
-                        let b = u16::from_be_bytes([ip[2], ip[3]]);
-                        let c = u16::from_be_bytes([ip[4], ip[5]]);
-                        let d = u16::from_be_bytes([ip[6], ip[7]]);
-                        let e = u16::from_be_bytes([ip[8], ip[9]]);
-                        let f = u16::from_be_bytes([ip[10], ip[11]]);
-                        let g = u16::from_be_bytes([ip[12], ip[13]]);
-                        let h = u16::from_be_bytes([ip[14], ip[15]]);
-                        format!("[{a:x}:{b:x}:{c:x}:{d:x}:{e:x}:{f:x}:{g:x}:{h:x}]:{port}")
+                        let ip: [u8; 16] = decrypted[offset..offset + 16].try_into().unwrap();
+                        let ipv6 = std::net::Ipv6Addr::from(ip);
+                        format!("[{ipv6}]:{port}")
                     }
                     _ => return,
                 };
@@ -1066,28 +1025,55 @@ pub async fn vmess_server(uuid_str: &str, hits: Arc<AtomicU32>) -> u16 {
     port
 }
 
-fn aes_cfb_decrypt(ciphertext: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-    use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+fn kdf(key: &[u8], paths: &[&[u8]]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let mut hmac_creator = <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").unwrap();
+    for path in paths {
+        let prev_result = hmac_creator.clone().finalize();
+        let mut inner_hmac =
+            <HmacSha256 as Mac>::new_from_slice(&prev_result.into_bytes()).unwrap();
+        inner_hmac.update(path);
+        hmac_creator = inner_hmac;
+    }
+    let final_result = hmac_creator.finalize();
+    let mut key_hmac = <HmacSha256 as Mac>::new_from_slice(&final_result.into_bytes()).unwrap();
+    key_hmac.update(key);
+    key_hmac.finalize().into_bytes().to_vec()
+}
+
+fn aes_ecb_decrypt_block(ciphertext: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
+    use aes::cipher::{generic_array::GenericArray, BlockDecrypt, KeyInit};
     use aes::Aes128;
 
     let cipher = Aes128::new(GenericArray::from_slice(key));
+    let mut block = GenericArray::clone_from_slice(ciphertext);
+    cipher.decrypt_block(&mut block);
+    let mut result = [0u8; 16];
+    result.copy_from_slice(&block);
+    result
+}
 
-    let mut plaintext = Vec::with_capacity(ciphertext.len());
-    let mut feedback = *iv;
+fn aes_gcm_decrypt(
+    ciphertext: &[u8],
+    aad: &[u8],
+    key: &[u8],
+    nonce: &[u8],
+) -> Result<Vec<u8>, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use aes_gcm::Aes128Gcm;
 
-    for chunk in ciphertext.chunks(16) {
-        let mut keystream = GenericArray::clone_from_slice(&feedback);
-        cipher.encrypt_block(&mut keystream);
-
-        let chunk_start = plaintext.len();
-        for (i, &byte) in chunk.iter().enumerate() {
-            plaintext.push(byte ^ keystream[i]);
-        }
-
-        if chunk.len() == 16 {
-            feedback.copy_from_slice(&ciphertext[chunk_start..chunk_start + 16]);
-        }
-    }
-
-    plaintext
+    let cipher = Aes128Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    let nonce_arr = aes_gcm::aead::generic_array::GenericArray::from_slice(nonce);
+    cipher
+        .decrypt(
+            nonce_arr,
+            aes_gcm::aead::Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|e| e.to_string())
 }

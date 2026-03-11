@@ -535,9 +535,6 @@ async fn test_vless_connect_hostname() {
 
 // ─── VMess ───────────────────────────────────────────────────────────────────────
 
-// TODO: VMess integration tests require a proper VMess server implementation
-// The current test server implementation needs work to properly handle the protocol.
-#[ignore]
 #[tokio::test]
 async fn test_vmess_connect_ipv4() {
     let (echo_port, _) = echo_server().await;
@@ -562,9 +559,6 @@ async fn test_vmess_connect_ipv4() {
 
 // ─── VMess ───────────────────────────────────────────────────────────────────────
 
-// TODO: VMess integration tests require a proper VMess server implementation
-// The current test server implementation needs work to properly handle the protocol.
-#[ignore]
 #[tokio::test]
 async fn test_vmess_connect_hostname() {
     let (echo_port, _) = echo_server().await;
