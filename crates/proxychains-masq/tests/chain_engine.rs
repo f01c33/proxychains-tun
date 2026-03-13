@@ -9,6 +9,7 @@ use std::{
 };
 
 use helpers::{echo_server, socks5_server};
+use indexmap::IndexMap;
 use proxychains_masq::{
     chain::{ChainConfig, ChainEngine, ChainType, DnatRule, LocalNet, ProxyEntry, ProxyType},
     proxy::Target,
@@ -22,6 +23,7 @@ fn socks5_proxy(addr: Ipv4Addr, port: u16) -> ProxyEntry {
         port,
         username: None,
         password: None,
+        extra: IndexMap::new(),
     }
 }
 
@@ -299,4 +301,130 @@ async fn test_dnat_rewrites_destination() {
     let mut buf = [0u8; 4];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"dnat");
+}
+
+// T-25: strict chain with three hops — all three proxies must be traversed.
+#[tokio::test]
+async fn test_strict_chain_three_hops() {
+    let (echo_port, _) = echo_server().await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let b_hits = Arc::new(AtomicU32::new(0));
+    let c_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+    let (_, proxy_b) = make_proxy(b_hits.clone()).await;
+    let (_, proxy_c) = make_proxy(c_hits.clone()).await;
+
+    let engine = ChainEngine::new(ChainConfig {
+        proxies: vec![proxy_a, proxy_b, proxy_c],
+        chain_type: ChainType::Strict,
+        ..Default::default()
+    });
+
+    let mut stream = engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port))
+        .await
+        .unwrap();
+
+    stream.write_all(b"3hop").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"3hop");
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1, "proxy A used");
+    assert_eq!(b_hits.load(Ordering::SeqCst), 1, "proxy B used");
+    assert_eq!(c_hits.load(Ordering::SeqCst), 1, "proxy C used");
+}
+
+// T-26: round-robin wraps around — 6 connections over 3 proxies, each used exactly twice.
+#[tokio::test]
+async fn test_round_robin_wraps_around() {
+    let (echo_port, _) = echo_server().await;
+    let hits: Vec<Arc<AtomicU32>> = (0..3).map(|_| Arc::new(AtomicU32::new(0))).collect();
+    let mut proxies = Vec::new();
+    for h in &hits {
+        let (_, p) = make_proxy(h.clone()).await;
+        proxies.push(p);
+    }
+
+    let engine = ChainEngine::new(ChainConfig {
+        proxies,
+        chain_type: ChainType::RoundRobin,
+        chain_len: 1,
+        ..Default::default()
+    });
+
+    for _ in 0..6 {
+        let mut stream = engine
+            .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port))
+            .await
+            .unwrap();
+        stream.write_all(b"x").await.unwrap();
+        let mut buf = [0u8; 1];
+        stream.read_exact(&mut buf).await.unwrap();
+    }
+
+    for (i, h) in hits.iter().enumerate() {
+        assert_eq!(
+            h.load(Ordering::SeqCst),
+            2,
+            "proxy {i} should be used exactly twice in 6-connection round-robin over 3 proxies"
+        );
+    }
+}
+
+// T-27: DNAT without a port constraint rewrites connections to any port.
+#[tokio::test]
+async fn test_dnat_wildcard_port() {
+    let (echo_port, _) = echo_server().await;
+    let proxy_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy) = make_proxy(proxy_hits.clone()).await;
+
+    // orig_port: None matches every port on 2.3.4.5.
+    let engine = ChainEngine::new(ChainConfig {
+        proxies: vec![proxy],
+        chain_type: ChainType::Strict,
+        dnats: vec![DnatRule {
+            orig_addr: Ipv4Addr::new(2, 3, 4, 5),
+            orig_port: None,
+            new_addr: Ipv4Addr::LOCALHOST,
+            new_port: Some(echo_port),
+        }],
+        ..Default::default()
+    });
+
+    // Use an arbitrary port on the fake destination.
+    let mut stream = engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::new(2, 3, 4, 5)), 12345))
+        .await
+        .unwrap();
+
+    stream.write_all(b"wild").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"wild");
+}
+
+// T-28: strict chain with a hostname target — the target hostname is forwarded
+// through the proxy chain unresolved.
+#[tokio::test]
+async fn test_chain_hostname_target() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy) = make_proxy(hits.clone()).await;
+
+    let engine = ChainEngine::new(ChainConfig {
+        proxies: vec![proxy],
+        chain_type: ChainType::Strict,
+        ..Default::default()
+    });
+
+    let mut stream = engine
+        .connect(Target::Host("127.0.0.1".to_owned(), echo_port))
+        .await
+        .unwrap();
+
+    stream.write_all(b"host").await.unwrap();
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"host");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

@@ -1,19 +1,20 @@
 use std::{
     collections::HashMap,
     io::Write,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        RwLock,
-    },
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
+use indexmap::IndexMap;
 use rand::{rngs::OsRng, seq::SliceRandom};
 use tokio::{net::TcpStream, time::timeout};
 
-use crate::proxy::{http, https, raw, socks4, socks5, BoxStream, Target};
+use crate::proxy::{
+    http, https, hysteria, hysteria2, raw, shadowsocks, socks4, socks5, trojan, tuic, vless, vmess,
+    wireguard, BoxStream, Target,
+};
 
 // ─── Public types re-exported from config ─────────────────────────────────────
 
@@ -34,6 +35,14 @@ pub enum ProxyType {
     /// controlled by [`ChainConfig::tls_skip_verify`].
     Https,
     Raw,
+    ShadowSocks,
+    Trojan,
+    Vless,
+    Vmess,
+    Hysteria,
+    Hysteria2,
+    Tuic,
+    WireGuard,
 }
 
 /// A single proxy in the chain.
@@ -44,6 +53,7 @@ pub struct ProxyEntry {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub extra: IndexMap<String, String>,
 }
 
 /// A localnet exclusion rule.
@@ -115,18 +125,36 @@ pub struct ChainEngine {
     config: ChainConfig,
     /// Shared offset for round-robin mode.
     rr_offset: AtomicUsize,
-    /// Cumulative failure counts keyed by `(addr, port)`.  Once a proxy
-    /// reaches `config.proxy_dead_threshold`, it is excluded from selection.
-    failure_counts: RwLock<HashMap<(IpAddr, u16), usize>>,
+    /// Stable index mapping `(addr, port)` → position in `config.proxies`.
+    /// Built once at construction; never mutated after that.
+    proxy_index: HashMap<(IpAddr, u16), usize>,
+    /// Per-proxy failure counters, indexed by position in `config.proxies`.
+    ///
+    /// Using atomics instead of a `RwLock<HashMap>` means `live_proxy_refs`
+    /// can read all counters with plain `Relaxed` loads — no lock acquisition,
+    /// no hash computation per proxy.  Eventual consistency is sufficient:
+    /// a proxy may receive one extra connection before being excluded, which
+    /// is an acceptable trade-off for the throughput gain.
+    failure_counts: Vec<AtomicUsize>,
 }
 
 impl ChainEngine {
     /// Create a new engine from `config`.
     pub fn new(config: ChainConfig) -> Self {
+        let proxy_index: HashMap<(IpAddr, u16), usize> = config
+            .proxies
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((p.addr, p.port), i))
+            .collect();
+        let failure_counts = (0..config.proxies.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
         ChainEngine {
             config,
             rr_offset: AtomicUsize::new(0),
-            failure_counts: RwLock::new(HashMap::new()),
+            proxy_index,
+            failure_counts,
         }
     }
 
@@ -325,23 +353,23 @@ impl ChainEngine {
 
     /// Return references to all proxies that have not been marked dead.
     ///
-    /// Falls back to the full proxy list if every proxy is dead, so that
+    /// No locks are acquired: failure counters are read with `Relaxed` atomic
+    /// loads.  Falls back to the full proxy list if every proxy is dead, so
     /// callers always have at least one candidate to try.
     pub fn live_proxy_refs(&self) -> Vec<&ProxyEntry> {
         let threshold = self.config.proxy_dead_threshold;
         if threshold == 0 {
             return self.config.proxies.iter().collect();
         }
-        let counts = self
-            .failure_counts
-            .read()
-            .expect("failure_counts RwLock poisoned");
-        let live: Vec<&ProxyEntry> = self
-            .config
-            .proxies
-            .iter()
-            .filter(|p| counts.get(&(p.addr, p.port)).copied().unwrap_or(0) < threshold)
-            .collect();
+        // Pre-allocate the full capacity so no realloc occurs when most/all
+        // proxies are live (the common case).  The Vec may be slightly over-
+        // allocated when some are dead, which is negligible.
+        let mut live = Vec::with_capacity(self.config.proxies.len());
+        for (i, p) in self.config.proxies.iter().enumerate() {
+            if self.failure_counts[i].load(Ordering::Relaxed) < threshold {
+                live.push(p);
+            }
+        }
         if live.is_empty() {
             // All proxies exceeded the threshold; reset by returning the full list
             // so the engine can keep working rather than silently failing forever.
@@ -361,12 +389,10 @@ impl ChainEngine {
         if self.config.proxy_dead_threshold == 0 {
             return;
         }
-        let mut counts = self
-            .failure_counts
-            .write()
-            .expect("failure_counts RwLock poisoned");
-        *counts.entry((proxy.addr, proxy.port)).or_insert(0) += 1;
-        let new_count = counts[&(proxy.addr, proxy.port)];
+        let Some(&idx) = self.proxy_index.get(&(proxy.addr, proxy.port)) else {
+            return;
+        };
+        let new_count = self.failure_counts[idx].fetch_add(1, Ordering::Relaxed) + 1;
         if new_count >= self.config.proxy_dead_threshold {
             tracing::debug!(
                 "proxy {}:{} marked dead after {new_count} failures",
@@ -499,6 +525,47 @@ async fn handshake(
             .await
         }
         ProxyType::Raw => raw::connect(stream, &next_target).await,
+        ProxyType::ShadowSocks => {
+            let cipher = user.ok_or_else(|| anyhow::anyhow!("shadowsocks: missing cipher"))?;
+            let password = pass.ok_or_else(|| anyhow::anyhow!("shadowsocks: missing password"))?;
+            shadowsocks::connect(stream, &next_target, cipher, password).await
+        }
+        ProxyType::Trojan => {
+            let password = pass.ok_or_else(|| anyhow::anyhow!("trojan: missing password"))?;
+            let sni = user.unwrap_or("localhost");
+            trojan::connect(stream, &next_target, password, sni, true).await
+        }
+        ProxyType::Vless => {
+            let uuid = pass.ok_or_else(|| anyhow::anyhow!("vless: missing uuid"))?;
+            let sni = user.unwrap_or("localhost");
+            vless::connect(stream, &next_target, uuid, sni, true).await
+        }
+        ProxyType::Vmess => {
+            let uuid = user.ok_or_else(|| anyhow::anyhow!("vmess: missing UUID (username)"))?;
+            vmess::connect(stream, &next_target, uuid).await
+        }
+        // QUIC-based protocols cannot be used as inner hops in a TCP chain.
+        // They must be the first (and only) hop and use their own QUIC endpoint.
+        ProxyType::Hysteria => {
+            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            drop(stream);
+            hysteria::connect(proxy_addr, &next_target, prev_proxy).await
+        }
+        ProxyType::Hysteria2 => {
+            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            drop(stream);
+            hysteria2::connect(proxy_addr, &next_target, prev_proxy).await
+        }
+        ProxyType::Tuic => {
+            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            drop(stream);
+            tuic::connect(proxy_addr, &next_target, prev_proxy).await
+        }
+        ProxyType::WireGuard => {
+            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            drop(stream);
+            wireguard::connect(proxy_addr, &next_target, prev_proxy).await
+        }
     }
 }
 

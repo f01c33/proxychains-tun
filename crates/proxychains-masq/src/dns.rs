@@ -153,9 +153,12 @@ fn dns_handle_query(packet: &[u8], map: &DnsMap) -> Option<Vec<u8>> {
         return None; // QDCOUNT must be 1
     }
 
-    // Parse QNAME
+    // Parse QNAME — build the dotted hostname directly into a single String to
+    // avoid the N+1 allocations that Vec<String> + join() would incur.
     let mut offset = 12usize;
-    let mut labels: Vec<String> = Vec::new();
+    // 64 bytes covers the vast majority of real-world domain names without
+    // triggering a reallocation; the allocator will grow if needed.
+    let mut qname = String::with_capacity(64);
     loop {
         if offset >= packet.len() {
             return None;
@@ -166,16 +169,20 @@ fn dns_handle_query(packet: &[u8], map: &DnsMap) -> Option<Vec<u8>> {
             break;
         }
         if len & 0xC0 != 0 {
-            return None;
-        } // pointer compression not handled
+            return None; // pointer compression not handled
+        }
         offset += 1;
         if offset + len > packet.len() {
             return None;
         }
-        labels.push(String::from_utf8_lossy(&packet[offset..offset + len]).into_owned());
+        if !qname.is_empty() {
+            qname.push('.');
+        }
+        // DNS labels are ASCII in practice; from_utf8_lossy returns Cow::Borrowed
+        // (zero-copy) for valid UTF-8, falling back to owned only for malformed input.
+        qname.push_str(&String::from_utf8_lossy(&packet[offset..offset + len]));
         offset += len;
     }
-    let qname = labels.join(".");
 
     if offset + 4 > packet.len() {
         return None;

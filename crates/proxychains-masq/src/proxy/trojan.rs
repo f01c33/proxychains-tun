@@ -7,6 +7,22 @@ use tokio_rustls::TlsConnector;
 
 use super::{BoxStream, Target};
 
+/// Establish a Trojan proxy tunnel over an existing TLS-wrapped stream.
+///
+/// Sends the Trojan handshake (SHA-224 password hash + CONNECT request) for
+/// `target` and returns the same stream ready for transparent data forwarding.
+///
+/// # Arguments
+///
+/// * `stream` — established TCP connection to the Trojan server
+/// * `target` — ultimate destination the server should proxy to
+/// * `password` — Trojan authentication password
+/// * `sni` — SNI hostname for TLS negotiation
+/// * `_skip_verify` — TLS certificate verification is always skipped (insecure verifier)
+///
+/// # Errors
+///
+/// Returns an error if TLS negotiation fails or any write to the stream fails.
 pub async fn connect(
     stream: BoxStream,
     target: &Target,

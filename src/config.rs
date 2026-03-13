@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use indexmap::IndexMap;
 
 // ─── Public types ─────────────────────────────────────────────────────────────
 
@@ -26,6 +27,14 @@ pub enum ProxyType {
     /// `--tls-skip-verify` CLI flag at runtime.
     Https,
     Raw,
+    ShadowSocks,
+    Trojan,
+    Vless,
+    Vmess,
+    Hysteria,
+    Hysteria2,
+    Tuic,
+    WireGuard,
 }
 
 impl fmt::Display for ProxyType {
@@ -36,6 +45,14 @@ impl fmt::Display for ProxyType {
             ProxyType::Http => write!(f, "http"),
             ProxyType::Https => write!(f, "https"),
             ProxyType::Raw => write!(f, "raw"),
+            ProxyType::ShadowSocks => write!(f, "ss"),
+            ProxyType::Trojan => write!(f, "trojan"),
+            ProxyType::Vless => write!(f, "vless"),
+            ProxyType::Vmess => write!(f, "vmess"),
+            ProxyType::Hysteria => write!(f, "hysteria"),
+            ProxyType::Hysteria2 => write!(f, "hysteria2"),
+            ProxyType::Tuic => write!(f, "tuic"),
+            ProxyType::WireGuard => write!(f, "wireguard"),
         }
     }
 }
@@ -47,6 +64,21 @@ pub struct ProxyEntry {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+    #[allow(dead_code)]
+    pub extra: IndexMap<String, String>,
+}
+
+impl Default for ProxyEntry {
+    fn default() -> Self {
+        ProxyEntry {
+            proxy_type: ProxyType::Socks5,
+            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            port: 1080,
+            username: None,
+            password: None,
+            extra: IndexMap::new(),
+        }
+    }
 }
 
 /// A localnet exclusion rule: direct connections (bypassing proxy) for matching IPs.
@@ -268,12 +300,17 @@ fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
         port,
         username,
         password,
+        extra: IndexMap::new(),
     })
 }
 
 fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
-    // socks5://[user:pass@]host:port
     let (scheme, rest) = s.split_once("://").context("missing '://'")?;
+
+    if scheme == "vmess" {
+        return parse_vmess_uri(rest);
+    }
+
     let proxy_type = parse_proxy_type(scheme)?;
 
     let (userinfo, hostport) = if let Some(at) = rest.rfind('@') {
@@ -287,23 +324,38 @@ fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
     let (username, password) = match userinfo {
         None => (None, None),
         Some(ui) => {
-            let (u, p) = ui.split_once(':').context("userinfo missing ':'")?;
-            (Some(u.to_owned()), Some(p.to_owned()))
+            if let Some((u, p)) = ui.split_once(':') {
+                (Some(u.to_owned()), Some(p.to_owned()))
+            } else {
+                (Some(ui.to_owned()), None)
+            }
         }
     };
 
-    let (host, port_str) = hostport.rsplit_once(':').context("missing ':port'")?;
-    let addr = parse_host_to_ip(host)?;
-    let port: u16 = port_str
-        .parse()
-        .with_context(|| format!("invalid port: {port_str:?}"))?;
+    let (host, port, extra) = if let Some((hp, query)) = hostport.rsplit_once('?') {
+        let (h, port_str) = hp.rsplit_once(':').context("missing ':port'")?;
+        let addr = parse_host_to_ip(h)?;
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("invalid port: {port_str:?}"))?;
+        let extra = parse_query_params(query);
+        (addr, port, extra)
+    } else {
+        let (h, port_str) = hostport.rsplit_once(':').context("missing ':port'")?;
+        let addr = parse_host_to_ip(h)?;
+        let port: u16 = port_str
+            .parse()
+            .with_context(|| format!("invalid port: {port_str:?}"))?;
+        (addr, port, IndexMap::new())
+    };
 
     Ok(ProxyEntry {
         proxy_type,
-        addr,
+        addr: host,
         port,
         username,
         password,
+        extra,
     })
 }
 
@@ -314,12 +366,108 @@ fn parse_proxy_type(s: &str) -> Result<ProxyType> {
         "http" => Ok(ProxyType::Http),
         "https" => Ok(ProxyType::Https),
         "raw" => Ok(ProxyType::Raw),
+        "ss" | "ssr" => Ok(ProxyType::ShadowSocks),
+        "trojan" => Ok(ProxyType::Trojan),
+        "vless" => Ok(ProxyType::Vless),
+        "vmess" => Ok(ProxyType::Vmess),
+        "hy" | "hysteria" | "hhysteria" => Ok(ProxyType::Hysteria),
+        "hy2" | "hysteria2" | "hhy2" | "hhysteria2" => Ok(ProxyType::Hysteria2),
+        "tuic" => Ok(ProxyType::Tuic),
+        "wireguard" => Ok(ProxyType::WireGuard),
         other => bail!("unknown proxy type: {other:?}"),
     }
 }
 
 fn parse_host_to_ip(s: &str) -> Result<IpAddr> {
     IpAddr::from_str(s).with_context(|| format!("invalid IP address: {s:?}"))
+}
+
+fn parse_query_params(query: &str) -> IndexMap<String, String> {
+    let mut map = IndexMap::new();
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=') {
+            map.insert(key.to_owned(), urlencoding_decode(value));
+        }
+    }
+    map
+}
+
+fn urlencoding_decode(s: &str) -> String {
+    let mut result = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '%' {
+            let hex: String = chars.by_ref().take(2).collect();
+            if hex.len() == 2 {
+                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                    result.push(byte as char);
+                    continue;
+                }
+            }
+            result.push('%');
+            result.push_str(&hex);
+        } else if c == '+' {
+            result.push(' ');
+        } else {
+            result.push(c);
+        }
+    }
+    result
+}
+
+fn parse_vmess_uri(rest: &str) -> Result<ProxyEntry> {
+    use base64::Engine;
+
+    let base64_str = rest.trim_end_matches('/');
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(base64_str)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(base64_str))
+        .context("failed to decode vmess base64")?;
+
+    let json_str = String::from_utf8(decoded).context("vmess JSON not valid UTF-8")?;
+    let json: serde_json::Value =
+        serde_json::from_str(&json_str).context("failed to parse vmess JSON")?;
+
+    let add = json["add"].as_str().context("vmess: missing 'add'")?;
+    let port_str = json["port"]
+        .as_str()
+        .map(|s| s.to_owned())
+        .or_else(|| json["port"].as_u64().map(|p| p.to_string()))
+        .context("vmess: missing 'port'")?;
+    let id = json["id"].as_str().context("vmess: missing 'id'")?;
+
+    let addr = parse_host_to_ip(add)?;
+    let port: u16 = port_str.parse().context("vmess: invalid port")?;
+
+    let mut extra = IndexMap::new();
+    if let Some(net) = json["net"].as_str() {
+        extra.insert("net".to_owned(), net.to_owned());
+    }
+    if let Some(tls) = json["tls"].as_str() {
+        extra.insert("tls".to_owned(), tls.to_owned());
+    }
+    if let Some(typ) = json["type"].as_str() {
+        extra.insert("type".to_owned(), typ.to_owned());
+    }
+    if let Some(sni) = json["sni"].as_str() {
+        extra.insert("sni".to_owned(), sni.to_owned());
+    }
+    if let Some(aid) = json["aid"]
+        .as_str()
+        .map(|s| s.to_owned())
+        .or_else(|| json["aid"].as_u64().map(|a| a.to_string()))
+    {
+        extra.insert("aid".to_owned(), aid);
+    }
+
+    Ok(ProxyEntry {
+        proxy_type: ProxyType::Vmess,
+        addr,
+        port,
+        username: Some(id.to_owned()),
+        password: None,
+        extra,
+    })
 }
 
 // ─── Localnet parser ──────────────────────────────────────────────────────────
@@ -490,6 +638,7 @@ fn dirs_home() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
     use std::net::Ipv4Addr;
 
     fn socks5_entry() -> &'static str {
@@ -693,5 +842,155 @@ mod tests {
         let cfg =
             parse_str("strict_chain\nquiet_mode\n[ProxyList]\nsocks5 127.0.0.1 1080").unwrap();
         assert!(cfg.quiet);
+    }
+
+    // T-A01: Parse ss:// and ssr:// URIs
+    #[test]
+    fn test_parse_ss_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nss://chacha20-ietf-poly1305:mypassword@1.2.3.4:8388",
+        )
+        .unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::ShadowSocks);
+        assert_eq!(p.addr, "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(p.port, 8388);
+        assert_eq!(p.username.as_deref(), Some("chacha20-ietf-poly1305"));
+        assert_eq!(p.password.as_deref(), Some("mypassword"));
+    }
+
+    #[test]
+    fn test_parse_ssr_uri_aliases_to_ss() {
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\nssr://aes-128-gcm:pass@1.2.3.4:8388").unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::ShadowSocks);
+    }
+
+    // T-A02: Parse trojan:// URIs
+    #[test]
+    fn test_parse_trojan_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\ntrojan://mysecret@1.2.3.4:443?sni=example.com&skip-verify=true"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Trojan);
+        assert_eq!(p.username.as_deref(), Some("mysecret"));
+        assert_eq!(p.extra.get("sni").map(|s| s.as_str()), Some("example.com"));
+        assert_eq!(p.extra.get("skip-verify").map(|s| s.as_str()), Some("true"));
+    }
+
+    // T-A03: Parse vless:// URIs
+    #[test]
+    fn test_parse_vless_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nvless://550e8400-e29b-41d4-a716-446655440000@1.2.3.4:443?flow=xtls-rprx-vision&sni=example.com"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Vless);
+        assert_eq!(
+            p.username.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(
+            p.extra.get("flow").map(|s| s.as_str()),
+            Some("xtls-rprx-vision")
+        );
+    }
+
+    // T-A04: Parse vmess:// URIs
+    #[test]
+    fn test_parse_vmess_uri() {
+        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"add":"1.2.3.4","port":"443","id":"550e8400-e29b-41d4-a716-446655440000","aid":"0","net":"tcp","type":"none","tls":"tls"}"#);
+        let line = format!("strict_chain\n[ProxyList]\nvmess://{blob}");
+        let cfg = parse_str(&line).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Vmess);
+        assert_eq!(p.addr, "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(p.port, 443);
+        assert_eq!(
+            p.username.as_deref(),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+    }
+
+    // T-A05: Parse hy:// URIs and scheme aliases
+    #[test]
+    fn test_parse_hy_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nhy://myuuid@1.2.3.4:36712?obfs=xplus&obfs-password=secret&sni=example.com"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Hysteria);
+        assert_eq!(p.username.as_deref(), Some("myuuid"));
+        assert_eq!(p.extra.get("obfs").map(|s| s.as_str()), Some("xplus"));
+    }
+
+    #[test]
+    fn test_parse_hysteria_alias() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nhysteria://myuuid@1.2.3.4:36712").unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Hysteria);
+    }
+
+    #[test]
+    fn test_parse_hhysteria_alias() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nhhysteria://myuuid@1.2.3.4:36712").unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Hysteria);
+    }
+
+    // T-A06: Parse hy2:// URIs and scheme aliases
+    #[test]
+    fn test_parse_hy2_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nhy2://mypassword@1.2.3.4:443?sni=example.com&skip-verify=true"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Hysteria2);
+        assert_eq!(p.username.as_deref(), Some("mypassword"));
+        assert_eq!(p.extra.get("sni").map(|s| s.as_str()), Some("example.com"));
+    }
+
+    #[test]
+    fn test_parse_hysteria2_aliases() {
+        for scheme in &["hysteria2", "hhy2", "hhysteria2"] {
+            let cfg = parse_str(&format!(
+                "strict_chain\n[ProxyList]\n{scheme}://pw@1.2.3.4:443"
+            ))
+            .unwrap();
+            assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Hysteria2);
+        }
+    }
+
+    // T-A07: Parse tuic:// and wireguard:// URIs
+    #[test]
+    fn test_parse_tuic_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\ntuic://myuuid:mypassword@1.2.3.4:443?congestion-controller=bbr&sni=example.com"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Tuic);
+        assert_eq!(p.username.as_deref(), Some("myuuid"));
+        assert_eq!(p.password.as_deref(), Some("mypassword"));
+        assert_eq!(
+            p.extra.get("congestion-controller").map(|s| s.as_str()),
+            Some("bbr")
+        );
+    }
+
+    #[test]
+    fn test_parse_wireguard_uri() {
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nwireguard://privkey@1.2.3.4:51820?public-key=pubkey&allowed-ips=0.0.0.0/0"
+        ).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::WireGuard);
+        assert_eq!(p.username.as_deref(), Some("privkey"));
+        assert_eq!(
+            p.extra.get("public-key").map(|s| s.as_str()),
+            Some("pubkey")
+        );
+        assert_eq!(
+            p.extra.get("allowed-ips").map(|s| s.as_str()),
+            Some("0.0.0.0/0")
+        );
     }
 }

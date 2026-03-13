@@ -291,6 +291,7 @@ fn to_chain_config(cfg: &config::Config, tls_skip_verify: bool) -> ChainConfig {
             port: p.port,
             username: p.username.clone(),
             password: p.password.clone(),
+            extra: p.extra.clone(),
         })
         .collect();
 
@@ -343,5 +344,13 @@ fn convert_proxy_type(t: &config::ProxyType) -> ProxyType {
         config::ProxyType::Http => ProxyType::Http,
         config::ProxyType::Https => ProxyType::Https,
         config::ProxyType::Raw => ProxyType::Raw,
+        config::ProxyType::ShadowSocks => ProxyType::Raw,
+        config::ProxyType::Trojan => ProxyType::Raw,
+        config::ProxyType::Vless => ProxyType::Raw,
+        config::ProxyType::Vmess => ProxyType::Raw,
+        config::ProxyType::Hysteria => ProxyType::Raw,
+        config::ProxyType::Hysteria2 => ProxyType::Raw,
+        config::ProxyType::Tuic => ProxyType::Raw,
+        config::ProxyType::WireGuard => ProxyType::Raw,
     }
 }

@@ -1,9 +1,15 @@
 use aes_gcm::aead::Aead;
+use anyhow::{anyhow, Context, Result};
 use chacha20poly1305::{aead::KeyInit, ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use md5::{Digest as Md5Digest, Md5};
+use rand::RngCore;
 use sha1::Sha1;
+use tokio::io::AsyncWriteExt;
 
+use super::{BoxStream, Target};
+
+/// Supported AEAD cipher suites for Shadowsocks.
 #[derive(Clone, Copy, Debug)]
 pub enum Cipher {
     Chacha20Poly1305,
@@ -12,6 +18,12 @@ pub enum Cipher {
 }
 
 impl Cipher {
+    /// Resolve a cipher from its canonical name string.
+    ///
+    /// Accepts both OpenSSL-style (`chacha20-ietf-poly1305`) and compact
+    /// (`chacha20poly1305`) name variants.
+    ///
+    /// Returns `None` if the name is not recognised.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
             "chacha20-ietf-poly1305" | "chacha20poly1305" => Some(Cipher::Chacha20Poly1305),
@@ -21,6 +33,7 @@ impl Cipher {
         }
     }
 
+    /// Return the required key length in bytes for this cipher.
     pub fn key_len(&self) -> usize {
         match self {
             Cipher::Chacha20Poly1305 => 32,
@@ -29,29 +42,51 @@ impl Cipher {
         }
     }
 
+    /// Return the nonce length in bytes (always 12 for AEAD ciphers used here).
     pub fn nonce_len(&self) -> usize {
         12
     }
 }
 
+/// Derive a symmetric key from a password using OpenSSL's EVP_BytesToKey (MD5 chaining).
+///
+/// This replicates the legacy key derivation used by classic Shadowsocks
+/// implementations before AEAD streams introduced proper salted KDF.
+///
+/// # Arguments
+///
+/// * `password` — raw password bytes
+/// * `key_len` — desired output key length in bytes
 pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
     let mut key = Vec::with_capacity(key_len);
-    let mut previous = Vec::new();
+    // Stack-allocated buffer; `prev_len` is 0 on the first iteration (empty
+    // previous hash) and 16 thereafter, matching OpenSSL EVP_BytesToKey semantics.
+    let mut previous = [0u8; 16];
+    let mut prev_len = 0usize;
 
     while key.len() < key_len {
         let mut hasher = Md5::new();
-        hasher.update(&previous);
+        hasher.update(&previous[..prev_len]);
         hasher.update(password);
-        let result = hasher.finalize();
-        let arr: [u8; 16] = result.into();
+        let arr: [u8; 16] = hasher.finalize().into();
         key.extend_from_slice(&arr);
-        previous = arr.to_vec();
+        previous = arr;
+        prev_len = 16;
     }
 
     key.truncate(key_len);
     key
 }
 
+/// Derive a per-session subkey from the master key and a random salt using HKDF-SHA1.
+///
+/// This is the subkey derivation step defined in the Shadowsocks AEAD spec.
+///
+/// # Arguments
+///
+/// * `master_key` — key derived from the password via [`evp_bytes_to_key`]
+/// * `salt` — random per-session salt sent in the stream header
+/// * `output_len` — desired subkey length (must match the cipher's key length)
 pub fn hkdf_derive(master_key: &[u8], salt: &[u8], output_len: usize) -> Vec<u8> {
     let hk = Hkdf::<Sha1>::new(Some(salt), master_key);
     let mut okm = vec![0u8; output_len];
@@ -59,6 +94,15 @@ pub fn hkdf_derive(master_key: &[u8], salt: &[u8], output_len: usize) -> Vec<u8>
     okm
 }
 
+/// Encrypt `plaintext` with the given AEAD cipher, key, and nonce.
+///
+/// # Returns
+///
+/// The authenticated ciphertext (plaintext + authentication tag).
+///
+/// # Errors
+///
+/// Returns a descriptive `String` error if the key or encryption operation fails.
 pub fn aead_encrypt(
     cipher: Cipher,
     key: &[u8],
@@ -96,6 +140,16 @@ pub fn aead_encrypt(
     }
 }
 
+/// Decrypt `ciphertext` with the given AEAD cipher, key, and nonce.
+///
+/// # Returns
+///
+/// The authenticated plaintext.
+///
+/// # Errors
+///
+/// Returns a descriptive `String` error if the key, authentication tag check, or
+/// decryption operation fails.
 pub fn aead_decrypt(
     cipher: Cipher,
     key: &[u8],
@@ -133,8 +187,23 @@ pub fn aead_decrypt(
     }
 }
 
+/// Encode a proxy target address into the Shadowsocks ATYP wire format.
+///
+/// Layout:
+/// - IPv4 — `0x01` + 4 bytes + 2-byte BE port
+/// - IPv6 — `0x04` + 16 bytes + 2-byte BE port
+/// - Domain — `0x03` + 1-byte length + domain bytes + 2-byte BE port
 pub fn encode_target_address(target: &super::Target) -> Vec<u8> {
-    let mut addr = Vec::new();
+    // Compute exact capacity up front to avoid reallocations:
+    // IPv4 = 1 (atyp) + 4 + 2 (port) = 7
+    // IPv6 = 1 + 16 + 2 = 19
+    // Domain = 1 + 1 (len) + domain_bytes + 2 = 4 + domain_bytes
+    let cap = match target {
+        super::Target::Ip(std::net::IpAddr::V4(_), _) => 7,
+        super::Target::Ip(std::net::IpAddr::V6(_), _) => 19,
+        super::Target::Host(h, _) => 4 + h.len(),
+    };
+    let mut addr = Vec::with_capacity(cap);
     match target {
         super::Target::Ip(ip, port) => {
             match ip {
@@ -159,6 +228,21 @@ pub fn encode_target_address(target: &super::Target) -> Vec<u8> {
     addr
 }
 
+/// Encrypt `data` as a Shadowsocks AEAD chunk: `[2-byte BE length] [ciphertext+tag]`.
+///
+/// Both the length field and the data are encrypted separately; the length ciphertext
+/// is prepended so the receiver can determine the data ciphertext size before reading.
+///
+/// # Arguments
+///
+/// * `cipher` — AEAD cipher to use
+/// * `subkey` — per-session subkey derived from the master key and salt
+/// * `nonce` — 16-bit monotonically incrementing counter (LE-encoded into bytes 10..12)
+/// * `data` — plaintext payload
+///
+/// # Errors
+///
+/// Returns a `String` error if AEAD encryption fails.
 pub fn create_aead_chunk(
     cipher: Cipher,
     subkey: &[u8],
@@ -168,16 +252,30 @@ pub fn create_aead_chunk(
     let mut nonce_bytes = [0u8; 12];
     nonce_bytes[10..].copy_from_slice(&nonce.to_le_bytes());
 
-    let mut ciphertext = aead_encrypt(cipher, subkey, &nonce_bytes, data)?;
+    let ciphertext = aead_encrypt(cipher, subkey, &nonce_bytes, data)?;
 
-    let mut chunk = Vec::new();
-    let len = (ciphertext.len() as u16).to_be_bytes();
-    chunk.extend_from_slice(&len);
-    chunk.append(&mut ciphertext);
+    // 2 bytes (BE length) + ciphertext + 16-byte auth tag (already in ciphertext).
+    let mut chunk = Vec::with_capacity(2 + ciphertext.len());
+    chunk.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
+    chunk.extend_from_slice(&ciphertext);
 
     Ok(chunk)
 }
 
+/// Decrypt a Shadowsocks AEAD chunk from `chunk` bytes.
+///
+/// Expects the wire format: `[2-byte BE length] [ciphertext+tag]`.
+///
+/// # Arguments
+///
+/// * `cipher` — AEAD cipher to use
+/// * `subkey` — per-session subkey
+/// * `nonce` — 16-bit counter matching the one used during [`create_aead_chunk`]
+/// * `chunk` — raw chunk bytes starting with the 2-byte length field
+///
+/// # Errors
+///
+/// Returns a `String` error if the chunk is too short, incomplete, or decryption fails.
 pub fn decrypt_aead_chunk(
     cipher: Cipher,
     subkey: &[u8],
@@ -201,12 +299,22 @@ pub fn decrypt_aead_chunk(
     aead_decrypt(cipher, subkey, &nonce_bytes, ciphertext)
 }
 
-use anyhow::{anyhow, Context, Result};
-use rand::RngCore;
-use tokio::io::AsyncWriteExt;
-
-use super::{BoxStream, Target};
-
+/// Establish a Shadowsocks AEAD proxy tunnel over an existing stream.
+///
+/// Generates a random salt, derives the per-session subkey, encrypts and sends the
+/// target address header, then returns the stream ready for transparent forwarding.
+///
+/// # Arguments
+///
+/// * `stream` — established TCP connection to the Shadowsocks server
+/// * `target` — ultimate destination the server should proxy to
+/// * `cipher_name` — AEAD cipher name (e.g. `"chacha20-ietf-poly1305"`)
+/// * `password` — Shadowsocks password used for key derivation
+///
+/// # Errors
+///
+/// Returns an error if the cipher name is unsupported, encryption fails, or stream
+/// I/O fails.
 pub async fn connect(
     mut stream: BoxStream,
     target: &Target,
@@ -231,7 +339,9 @@ pub async fn connect(
 
     let addr_data = encode_target_address(target);
 
-    let mut header = Vec::new();
+    // Encrypted length field: 2 plaintext bytes + 16-byte tag.
+    // Encrypted address: addr_data.len() plaintext bytes + 16-byte tag.
+    let mut header = Vec::with_capacity(18 + addr_data.len() + 16);
 
     {
         let len_bytes = (addr_data.len() as u16).to_be_bytes();
@@ -302,5 +412,97 @@ mod tests {
         let subkey = hkdf_derive(&master, &salt, 32);
         assert_eq!(subkey.len(), 32);
         assert_eq!(subkey, hkdf_derive(&master, &salt, 32));
+    }
+
+    #[test]
+    fn test_aes_256_gcm_roundtrip() {
+        let key = [0u8; 32];
+        let nonce = [0u8; 12];
+        let plaintext = b"hello aes-256-gcm";
+        let ct = aead_encrypt(Cipher::Aes256Gcm, &key, &nonce, plaintext).unwrap();
+        assert_eq!(
+            aead_decrypt(Cipher::Aes256Gcm, &key, &nonce, &ct).unwrap(),
+            plaintext
+        );
+    }
+
+    #[test]
+    fn test_create_decrypt_chunk_roundtrip() {
+        let key = [0u8; 32];
+        let data = b"chunk payload data";
+        let chunk = create_aead_chunk(Cipher::Chacha20Poly1305, &key, 7, data).unwrap();
+        let recovered = decrypt_aead_chunk(Cipher::Chacha20Poly1305, &key, 7, &chunk).unwrap();
+        assert_eq!(recovered, data);
+    }
+
+    #[test]
+    fn test_create_decrypt_chunk_nonce_mismatch_fails() {
+        let key = [0u8; 32];
+        let data = b"payload";
+        let chunk = create_aead_chunk(Cipher::Chacha20Poly1305, &key, 0, data).unwrap();
+        // Wrong nonce counter (1 vs 0) causes AEAD authentication to fail.
+        let result = decrypt_aead_chunk(Cipher::Chacha20Poly1305, &key, 1, &chunk);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_decrypt_chunk_too_short_errors() {
+        let key = [0u8; 32];
+        let result = decrypt_aead_chunk(Cipher::Chacha20Poly1305, &key, 0, &[]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_encode_target_address_ipv4() {
+        use super::super::Target;
+        use std::net::{IpAddr, Ipv4Addr};
+        let target = Target::Ip(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 80);
+        let enc = encode_target_address(&target);
+        assert_eq!(enc[0], 0x01);
+        assert_eq!(&enc[1..5], &[1, 2, 3, 4]);
+        assert_eq!(u16::from_be_bytes([enc[5], enc[6]]), 80);
+    }
+
+    #[test]
+    fn test_encode_target_address_ipv6() {
+        use super::super::Target;
+        use std::net::{IpAddr, Ipv6Addr};
+        let target = Target::Ip(IpAddr::V6(Ipv6Addr::LOCALHOST), 443);
+        let enc = encode_target_address(&target);
+        assert_eq!(enc[0], 0x04);
+        assert_eq!(enc.len(), 19); // 1 + 16 + 2
+        assert_eq!(u16::from_be_bytes([enc[17], enc[18]]), 443);
+    }
+
+    #[test]
+    fn test_encode_target_address_hostname() {
+        use super::super::Target;
+        let target = Target::Host("example.com".to_owned(), 443);
+        let enc = encode_target_address(&target);
+        assert_eq!(enc[0], 0x03);
+        assert_eq!(enc[1], 11); // len("example.com")
+        assert_eq!(&enc[2..13], b"example.com");
+        assert_eq!(u16::from_be_bytes([enc[13], enc[14]]), 443);
+    }
+
+    #[test]
+    fn test_cipher_from_name_unknown_returns_none() {
+        assert!(Cipher::from_name("rc4-md5").is_none());
+        assert!(Cipher::from_name("").is_none());
+        assert!(Cipher::from_name("salsa20").is_none());
+    }
+
+    #[test]
+    fn test_nonce_len_is_always_12() {
+        assert_eq!(Cipher::Chacha20Poly1305.nonce_len(), 12);
+        assert_eq!(Cipher::Aes128Gcm.nonce_len(), 12);
+        assert_eq!(Cipher::Aes256Gcm.nonce_len(), 12);
+    }
+
+    #[test]
+    fn test_key_len_matches_cipher() {
+        assert_eq!(Cipher::Chacha20Poly1305.key_len(), 32);
+        assert_eq!(Cipher::Aes128Gcm.key_len(), 16);
+        assert_eq!(Cipher::Aes256Gcm.key_len(), 32);
     }
 }

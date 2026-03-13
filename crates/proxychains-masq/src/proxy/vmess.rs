@@ -8,10 +8,32 @@ use tokio::io::AsyncWriteExt;
 
 use super::{BoxStream, Target};
 
+/// Establish a VMess proxy tunnel using the modern AEAD authentication format.
+///
+/// Delegates to [`connect_aead`]. See its documentation for details.
+///
+/// # Errors
+///
+/// Returns an error if UUID parsing, encryption, or stream I/O fails.
 pub async fn connect(stream: BoxStream, target: &Target, uuid_str: &str) -> Result<BoxStream> {
     connect_aead(stream, target, uuid_str).await
 }
 
+/// Establish a VMess proxy tunnel using AEAD authentication (VMess AEAD format).
+///
+/// Constructs and sends the VMess AEAD request header — including the encrypted
+/// auth ID, encrypted header length, and encrypted request header — then returns
+/// the stream ready for transparent data forwarding.
+///
+/// # Arguments
+///
+/// * `stream` — established TCP connection to the VMess server
+/// * `target` — ultimate destination the server should proxy to
+/// * `uuid_str` — VMess user UUID (standard dashed format or 32-char hex)
+///
+/// # Errors
+///
+/// Returns an error if UUID parsing, KDF/encryption, or stream I/O fails.
 pub async fn connect_aead(stream: BoxStream, target: &Target, uuid_str: &str) -> Result<BoxStream> {
     let mut stream = stream;
     let uuid_bytes: [u8; 16] = parse_uuid(uuid_str)?;
@@ -24,13 +46,15 @@ pub async fn connect_aead(stream: BoxStream, target: &Target, uuid_str: &str) ->
     let auth_key_vec = kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
     let auth_key: [u8; 16] = auth_key_vec[..16].try_into().expect("auth key length");
 
-    let mut rng = rand::thread_rng();
-    let rand_bytes: [u8; 4] = rng.gen();
+    // Generate all random bytes before any await points so ThreadRng is
+    // not held across .await (ThreadRng is !Send).
+    let (rand_bytes, nonce): ([u8; 4], [u8; 8]) = {
+        let mut rng = rand::thread_rng();
+        (rng.gen(), rng.gen())
+    };
 
     let auth_id_plain = build_auth_id_plain(timestamp, &rand_bytes);
     let e_auid = aes_ecb_encrypt_block(&auth_id_plain, &auth_key);
-
-    let nonce: [u8; 8] = rng.gen();
 
     let header_plain = build_request_header(target)?;
     let header_len = header_plain.len() as u16;
@@ -80,6 +104,21 @@ pub async fn connect_aead(stream: BoxStream, target: &Target, uuid_str: &str) ->
     Ok(stream)
 }
 
+/// Establish a VMess proxy tunnel using the legacy MD5 authentication format.
+///
+/// Sends an HMAC-MD5 auth token followed by an AES-CFB encrypted request header.
+/// This is the original VMess authentication scheme, retained for compatibility
+/// with older servers that do not support AEAD. Prefer [`connect_aead`] where possible.
+///
+/// # Arguments
+///
+/// * `stream` — established TCP connection to the VMess server
+/// * `target` — ultimate destination the server should proxy to
+/// * `uuid_str` — VMess user UUID (standard dashed format or 32-char hex)
+///
+/// # Errors
+///
+/// Returns an error if UUID parsing or stream I/O fails.
 #[allow(dead_code)]
 pub async fn connect_md5(stream: BoxStream, target: &Target, uuid_str: &str) -> Result<BoxStream> {
     let mut stream = stream;
@@ -198,19 +237,18 @@ fn build_request_header(target: &Target) -> Result<Vec<u8>> {
     let cmd: u8 = 0x01;
 
     let port = target.port();
-    let (addr_type, addr_bytes): (u8, Vec<u8>) = match target {
-        Target::Ip(ip, _) => match ip {
-            std::net::IpAddr::V4(ipv4) => (0x01, ipv4.octets().to_vec()),
-            std::net::IpAddr::V6(ipv6) => (0x03, ipv6.octets().to_vec()),
-        },
-        Target::Host(host, _) => {
-            let mut bytes = vec![host.len() as u8];
-            bytes.extend_from_slice(host.as_bytes());
-            (0x02, bytes)
-        }
-    };
 
-    let mut plaintext = vec![0x01];
+    // Fixed prefix: 1+16+16+1+1+1+1+1+2+1 = 41 bytes before the address.
+    // Address variable part: 4 (IPv4), 16 (IPv6), or 1+hostname_len (domain).
+    // Suffix: up to 15 padding bytes + 4-byte FNV checksum.
+    let addr_extra = match target {
+        Target::Ip(std::net::IpAddr::V4(_), _) => 4,
+        Target::Ip(std::net::IpAddr::V6(_), _) => 16,
+        Target::Host(h, _) => 1 + h.len(),
+    };
+    let mut plaintext = Vec::with_capacity(41 + addr_extra + padding_len as usize + 4);
+
+    plaintext.push(0x01);
     plaintext.extend_from_slice(&data_iv);
     plaintext.extend_from_slice(&data_key);
     plaintext.push(response_auth);
@@ -219,8 +257,23 @@ fn build_request_header(target: &Target) -> Result<Vec<u8>> {
     plaintext.push(reserved);
     plaintext.push(cmd);
     plaintext.extend_from_slice(&port.to_be_bytes());
-    plaintext.push(addr_type);
-    plaintext.extend_from_slice(&addr_bytes);
+    match target {
+        Target::Ip(ip, _) => match ip {
+            std::net::IpAddr::V4(ipv4) => {
+                plaintext.push(0x01);
+                plaintext.extend_from_slice(&ipv4.octets());
+            }
+            std::net::IpAddr::V6(ipv6) => {
+                plaintext.push(0x03);
+                plaintext.extend_from_slice(&ipv6.octets());
+            }
+        },
+        Target::Host(host, _) => {
+            plaintext.push(0x02);
+            plaintext.push(host.len() as u8);
+            plaintext.extend_from_slice(host.as_bytes());
+        }
+    }
 
     for _ in 0..padding_len {
         plaintext.push(rng.gen());
@@ -276,19 +329,15 @@ fn build_request_header_md5(uuid: &[u8; 16], timestamp: u64, target: &Target) ->
     let cmd: u8 = 0x01;
 
     let port = target.port();
-    let (addr_type, addr_bytes): (u8, Vec<u8>) = match target {
-        Target::Ip(ip, _) => match ip {
-            std::net::IpAddr::V4(ipv4) => (0x01, ipv4.octets().to_vec()),
-            std::net::IpAddr::V6(ipv6) => (0x03, ipv6.octets().to_vec()),
-        },
-        Target::Host(host, _) => {
-            let mut bytes = vec![host.len() as u8];
-            bytes.extend_from_slice(host.as_bytes());
-            (0x02, bytes)
-        }
-    };
 
-    let mut plaintext = vec![0x01];
+    let addr_extra = match target {
+        Target::Ip(std::net::IpAddr::V4(_), _) => 4,
+        Target::Ip(std::net::IpAddr::V6(_), _) => 16,
+        Target::Host(h, _) => 1 + h.len(),
+    };
+    let mut plaintext = Vec::with_capacity(41 + addr_extra + padding_len as usize + 4);
+
+    plaintext.push(0x01);
     plaintext.extend_from_slice(&data_iv);
     plaintext.extend_from_slice(&data_key);
     plaintext.push(response_auth);
@@ -297,8 +346,23 @@ fn build_request_header_md5(uuid: &[u8; 16], timestamp: u64, target: &Target) ->
     plaintext.push(reserved);
     plaintext.push(cmd);
     plaintext.extend_from_slice(&port.to_be_bytes());
-    plaintext.push(addr_type);
-    plaintext.extend_from_slice(&addr_bytes);
+    match target {
+        Target::Ip(ip, _) => match ip {
+            std::net::IpAddr::V4(ipv4) => {
+                plaintext.push(0x01);
+                plaintext.extend_from_slice(&ipv4.octets());
+            }
+            std::net::IpAddr::V6(ipv6) => {
+                plaintext.push(0x03);
+                plaintext.extend_from_slice(&ipv6.octets());
+            }
+        },
+        Target::Host(host, _) => {
+            plaintext.push(0x02);
+            plaintext.push(host.len() as u8);
+            plaintext.extend_from_slice(host.as_bytes());
+        }
+    }
 
     for _ in 0..padding_len {
         plaintext.push(rng.gen());
@@ -404,5 +468,66 @@ mod tests {
         let key = [0u8; 16];
         let result = kdf(&key, &[b"test path"]);
         assert_eq!(result.len(), 32);
+    }
+
+    #[test]
+    fn test_kdf_two_paths_differ_from_one() {
+        let key = [0u8; 16];
+        let one_path = kdf(&key, &[b"path1"]);
+        let two_paths = kdf(&key, &[b"path1", b"path2"]);
+        assert_ne!(one_path, two_paths, "chaining paths must change output");
+    }
+
+    #[test]
+    fn test_kdf_different_keys_differ() {
+        let a = kdf(b"key_a", &[b"path"]);
+        let b = kdf(b"key_b", &[b"path"]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_parse_uuid_invalid_hex_errors() {
+        assert!(parse_uuid("not-a-uuid-hex-string-bad-chars!!").is_err());
+    }
+
+    #[test]
+    fn test_parse_uuid_wrong_length_errors() {
+        assert!(parse_uuid("tooshort").is_err());
+    }
+
+    #[test]
+    fn test_build_auth_id_first_8_bytes_are_timestamp() {
+        let ts: u64 = 1_700_000_000;
+        let rand_bytes = [0xDE, 0xAD, 0xBE, 0xEF];
+        let plain = build_auth_id_plain(ts, &rand_bytes);
+        assert_eq!(&plain[..8], &ts.to_be_bytes());
+        assert_eq!(&plain[8..12], &rand_bytes);
+    }
+
+    #[test]
+    fn test_build_auth_id_crc_covers_first_12_bytes() {
+        let plain = build_auth_id_plain(0, &[0; 4]);
+        let expected_crc = crc32fast::hash(&plain[..12]);
+        assert_eq!(
+            u32::from_be_bytes(plain[12..16].try_into().unwrap()),
+            expected_crc
+        );
+    }
+
+    #[test]
+    fn test_fnv1a_empty_is_offset_basis() {
+        // FNV-1a offset basis for 32-bit is 2166136261.
+        assert_eq!(fnv1a_hash(b""), 2166136261);
+    }
+
+    #[test]
+    fn test_aes_ecb_different_keys_differ() {
+        let block = [1u8; 16];
+        let key_a = [0u8; 16];
+        let key_b = [0xFF; 16];
+        assert_ne!(
+            aes_ecb_encrypt_block(&block, &key_a),
+            aes_ecb_encrypt_block(&block, &key_b)
+        );
     }
 }

@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use indexmap::IndexMap;
 use nix::{
     sched::CloneFlags,
     sys::wait::{waitpid, WaitStatus},
@@ -211,6 +212,7 @@ fn run_tunnel_test(fake_hostname: &str) -> WaitStatus {
                 port: socks_port,
                 username: None,
                 password: None,
+                extra: IndexMap::new(),
             }],
             chain_len: 1,
             chain_retries: 3,

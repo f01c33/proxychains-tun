@@ -1,12 +1,16 @@
 pub mod http;
 pub mod https;
+pub mod hysteria;
+pub mod hysteria2;
 pub mod raw;
 pub mod shadowsocks;
 pub mod socks4;
 pub mod socks5;
 pub mod trojan;
+pub mod tuic;
 pub mod vless;
 pub mod vmess;
+pub mod wireguard;
 
 use std::{fmt, net::IpAddr};
 

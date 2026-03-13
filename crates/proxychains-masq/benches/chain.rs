@@ -1,4 +1,5 @@
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
+use indexmap::IndexMap;
 use proxychains_masq::{
     chain::{ChainConfig, ChainEngine, ChainType, DnatRule, LocalNet, ProxyEntry, ProxyType},
     proxy::Target,
@@ -15,6 +16,7 @@ fn make_proxies(n: usize) -> Vec<ProxyEntry> {
             port: 1080,
             username: None,
             password: None,
+            extra: IndexMap::new(),
         })
         .collect()
 }
