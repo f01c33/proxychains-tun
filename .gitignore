@@ -1,2 +1,7 @@
 /target/
 proxychains.conf
+
+# Proxy lists and test configs with real proxy URIs
+newprotocols.conf
+scripts/*.conf
+scripts/*.txt
