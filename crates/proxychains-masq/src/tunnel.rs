@@ -19,6 +19,7 @@
 
 use std::{
     collections::HashMap,
+    collections::VecDeque,
     fs::File,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr},
@@ -39,6 +40,7 @@ use smoltcp::{
         Ipv4Packet, TcpPacket, UdpPacket,
     },
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::Handle,
@@ -139,8 +141,19 @@ pub struct TunnelConfig {
 struct FlowInfo {
     /// Forward smoltcp-received bytes to the relay task.
     to_relay: mpsc::Sender<Vec<u8>>,
+    /// Buffered smoltcp data that could not be `try_send`'d because the
+    /// `to_relay` channel was full.  Retried on the next poll iteration.
+    to_relay_overflow: Option<Vec<u8>>,
     /// Receive bytes from the relay task to write into the smoltcp socket.
     from_relay: mpsc::Receiver<Vec<u8>>,
+    /// Queued relay→smoltcp chunks that could not fit into the smoltcp TX
+    /// buffer in a single `send_slice` call.  Each entry is (data, offset)
+    /// where offset is the number of bytes already written.
+    write_queue: VecDeque<(Vec<u8>, usize)>,
+    /// Set to `true` by the relay task when it exits due to a clean server EOF
+    /// (`proxy_r.read() == Ok(0)`).  When `false`, the relay failed (proxy
+    /// error, mid-stream reset, etc.) and the smoltcp socket should be aborted.
+    clean_close: Arc<AtomicBool>,
 }
 
 // ─── ProxyChainTunnel ─────────────────────────────────────────────────────────
@@ -190,8 +203,10 @@ impl ProxyChainTunnel {
 
 // ─── Poll loop ────────────────────────────────────────────────────────────────
 
-/// The maximum number of bytes per channel message.
-const CHANNEL_CAPACITY: usize = 64;
+/// Buffered-message capacity for per-flow channels (smoltcp ↔ relay task).
+/// Large enough to absorb bursts without back-pressure stalling the relay,
+/// but small enough that memory usage stays bounded per flow.
+const CHANNEL_CAPACITY: usize = 256;
 /// Receive and transmit buffer sizes for each smoltcp TCP socket.
 const SOCKET_BUF: usize = 64 * 1024;
 /// Maximum time to wait on the TUN fd between smoltcp polls.
@@ -330,15 +345,25 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
             // Create the channel pair for this flow.
             let (to_relay_tx, to_relay_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
             let (from_relay_tx, from_relay_rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
+            let clean_close = Arc::new(AtomicBool::new(false));
 
             let eng = engine.clone();
-            rt.spawn(relay_flow(eng, target, to_relay_rx, from_relay_tx));
+            rt.spawn(relay_flow(
+                eng,
+                target,
+                to_relay_rx,
+                from_relay_tx,
+                clean_close.clone(),
+            ));
 
             active.insert(
                 handle,
                 FlowInfo {
                     to_relay: to_relay_tx,
+                    to_relay_overflow: None,
                     from_relay: from_relay_rx,
+                    write_queue: VecDeque::new(),
+                    clean_close,
                 },
             );
             false // remove from pending
@@ -348,25 +373,107 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
         active.retain(|&handle, info| {
             let sock = sockets.get_mut::<TcpSocket>(handle);
 
-            // smoltcp socket → relay task
-            if sock.can_recv() {
-                if let Ok(data) = sock.recv(|b| (b.len(), b.to_vec())) {
-                    if !data.is_empty() {
-                        let _ = info.to_relay.try_send(data);
+            // relay task → smoltcp socket
+            //
+            // Flush any previously-queued chunks first (partial `send_slice`
+            // writes from a prior iteration where the TX buffer was too full).
+            while let Some((data, offset)) = info.write_queue.front_mut() {
+                match sock.send_slice(&data[*offset..]) {
+                    Ok(n) => {
+                        *offset += n;
+                        if *offset >= data.len() {
+                            info.write_queue.pop_front();
+                        } else {
+                            break; // TX buffer still full; retry next iteration
+                        }
                     }
+                    Err(_) => break,
                 }
             }
 
-            // relay task → smoltcp socket
-            while let Ok(data) = info.from_relay.try_recv() {
-                let _ = sock.send_slice(&data);
+            // Drain new chunks from the relay channel only when the queue is
+            // empty; otherwise we'd pile up data we can't send yet anyway.
+            let relay_exited = if info.write_queue.is_empty() {
+                loop {
+                    match info.from_relay.try_recv() {
+                        Ok(data) => {
+                            let n = sock.send_slice(&data).unwrap_or(0);
+                            if n < data.len() {
+                                // Partial write — queue the remainder so it is
+                                // retried on the next poll iteration rather
+                                // than being silently dropped.
+                                info.write_queue.push_back((data, n));
+                                break false;
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break false,
+                        Err(mpsc::error::TryRecvError::Disconnected) => break true,
+                    }
+                }
+            } else {
+                // Queue is non-empty; just check whether the relay has exited
+                // without draining the channel (which we'll catch next iteration).
+                matches!(
+                    info.from_relay.try_recv(),
+                    Err(mpsc::error::TryRecvError::Disconnected)
+                )
+            };
+
+            // smoltcp socket → relay task
+            //
+            // Retry previously-overflowed data before reading new data so
+            // delivery order is preserved.
+            if let Some(pending) = info.to_relay_overflow.take() {
+                match info.to_relay.try_send(pending) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(d)) => {
+                        info.to_relay_overflow = Some(d);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
 
-            // Clean up closed sockets.
-            if matches!(
-                sock.state(),
-                tcp::State::Closed | tcp::State::CloseWait | tcp::State::TimeWait
-            ) && !sock.can_recv()
+            // Only read new data from smoltcp when there is no overflow
+            // pending (so we don't lose the overflow by overwriting it).
+            if info.to_relay_overflow.is_none() && sock.can_recv() {
+                if let Ok(data) = sock.recv(|b| (b.len(), b.to_vec())) {
+                    if !data.is_empty() {
+                        if let Err(mpsc::error::TrySendError::Full(d)) =
+                            info.to_relay.try_send(data)
+                        {
+                            info.to_relay_overflow = Some(d);
+                        }
+                    }
+                }
+            }
+            // If the relay task exited, close the smoltcp socket.
+            //
+            // Clean server EOF (`clean_close = true`): use `close()` so that
+            // data already written to the smoltcp send buffer is delivered to
+            // the application before the FIN is sent.  `abort()` (RST) would
+            // discard that buffered data, producing "Connection reset by peer"
+            // even on successful responses.
+            //
+            // Relay failure (`clean_close = false`, e.g. proxy TLS error):
+            // use `abort()` (RST) so the application sees a hard error
+            // immediately rather than a confusing "unexpected EOF".
+            let skip_cleanup = relay_exited && sock.is_active();
+            if skip_cleanup {
+                if info.clean_close.load(Ordering::Relaxed) {
+                    sock.close();
+                } else {
+                    sock.abort();
+                }
+            }
+
+            // Clean up closed sockets (but not the one we just aborted — give
+            // smoltcp one cycle to transmit the RST first).
+            if !skip_cleanup
+                && matches!(
+                    sock.state(),
+                    tcp::State::Closed | tcp::State::CloseWait | tcp::State::TimeWait
+                )
+                && !sock.can_recv()
             {
                 sockets.remove(handle);
                 return false;
@@ -385,6 +492,7 @@ async fn relay_flow(
     target: Target,
     mut smol_rx: mpsc::Receiver<Vec<u8>>,
     smol_tx: mpsc::Sender<Vec<u8>>,
+    clean_close: Arc<AtomicBool>,
 ) {
     let proxy: BoxStream = match engine.connect(target.clone()).await {
         Ok(s) => s,
@@ -395,23 +503,69 @@ async fn relay_flow(
     };
 
     let (mut proxy_r, mut proxy_w) = tokio::io::split(proxy);
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 16384];
+
+    // Half-close flags: each direction closes independently.
+    //
+    // `proxy_done`:  proxy sent FIN on its write side (Ok(0) from proxy_r).
+    //               We still forward any remaining smol_rx data to proxy_w
+    //               because the proxy's READ side may still be open.
+    // `smol_done`:  smoltcp closed the channel (smol_rx returned None), meaning
+    //               curl has disconnected or finished sending.  Shut down proxy_w
+    //               so the proxy sees EOF on its read side.
+    let mut proxy_done = false;
+    let mut smol_done = false;
 
     loop {
+        if proxy_done && smol_done {
+            break;
+        }
         tokio::select! {
-            // smoltcp → proxy
-            data = smol_rx.recv() => {
+            // smoltcp → proxy  (skip when smol is already done)
+            data = smol_rx.recv(), if !smol_done => {
                 match data {
-                    Some(d) => { if proxy_w.write_all(&d).await.is_err() { break; } }
-                    None => break,
+                    None => {
+                        debug!("relay: smoltcp→proxy EOF for {target}");
+                        smol_done = true;
+                        // Signal end-of-stream to the proxy so it can flush/close.
+                        proxy_w.shutdown().await.ok();
+                    }
+                    Some(d) => {
+                        debug!(
+                            "relay: client→proxy {} B for {target} [{:02x?}…]",
+                            d.len(),
+                            &d[..d.len().min(8)]
+                        );
+                        if let Err(e) = proxy_w.write_all(&d).await {
+                            debug!("relay: proxy write error for {target}: {e}");
+                            break;
+                        }
+                    }
                 }
             }
-            // proxy → smoltcp
-            n = proxy_r.read(&mut buf) => {
+            // proxy → smoltcp  (skip when proxy is already done)
+            n = proxy_r.read(&mut buf), if !proxy_done => {
                 match n {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        // Server closed its write side cleanly.  Signal the poll
+                        // loop to use close() (FIN) rather than abort() (RST) so
+                        // any data already in the smoltcp TX buffer reaches curl.
+                        debug!("relay: proxy→smoltcp EOF for {target}");
+                        clean_close.store(true, Ordering::Relaxed);
+                        proxy_done = true;
+                    }
+                    Err(e) => {
+                        warn!("relay: proxy read error for {target}: {e}");
+                        break;
+                    }
                     Ok(n) => {
+                        debug!(
+                            "relay: proxy→client {} B for {target} [{:02x?}…]",
+                            n,
+                            &buf[..n.min(8)]
+                        );
                         if smol_tx.send(buf[..n].to_vec()).await.is_err() {
+                            debug!("relay: smoltcp channel closed for {target}");
                             break;
                         }
                     }

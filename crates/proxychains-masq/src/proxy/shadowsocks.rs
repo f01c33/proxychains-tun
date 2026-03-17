@@ -1,27 +1,43 @@
+use std::{
+    io,
+    pin::Pin,
+    task::{ready, Context as TaskContext, Poll},
+};
+
+use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
+use aes::{Aes128, Aes256};
 use aes_gcm::aead::Aead;
 use anyhow::{anyhow, Context, Result};
-use chacha20poly1305::{aead::KeyInit, ChaCha20Poly1305, Nonce};
+use bytes::BytesMut;
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use md5::{Digest as Md5Digest, Md5};
 use rand::RngCore;
 use sha1::Sha1;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{BoxStream, Target};
 
-/// Supported AEAD cipher suites for Shadowsocks.
+/// Supported cipher suites for Shadowsocks.
+///
+/// Variants ending in `Gcm` / `Poly1305` are AEAD ciphers (Shadowsocks AEAD
+/// stream format).  Variants ending in `Cfb` are legacy stream ciphers
+/// (Shadowsocks stream format).
 #[derive(Clone, Copy, Debug)]
 pub enum Cipher {
+    // AEAD ciphers (recommended, authenticated).
     Chacha20Poly1305,
     Aes128Gcm,
     Aes256Gcm,
+    // Legacy stream ciphers.
+    Aes128Cfb,
+    Aes256Cfb,
 }
 
 impl Cipher {
     /// Resolve a cipher from its canonical name string.
     ///
-    /// Accepts both OpenSSL-style (`chacha20-ietf-poly1305`) and compact
-    /// (`chacha20poly1305`) name variants.
+    /// Accepts common alias spellings used by various Shadowsocks clients.
     ///
     /// Returns `None` if the name is not recognised.
     pub fn from_name(name: &str) -> Option<Self> {
@@ -29,6 +45,8 @@ impl Cipher {
             "chacha20-ietf-poly1305" | "chacha20poly1305" => Some(Cipher::Chacha20Poly1305),
             "aes-128-gcm" | "aes128gcm" => Some(Cipher::Aes128Gcm),
             "aes-256-gcm" | "aes256gcm" => Some(Cipher::Aes256Gcm),
+            "aes-128-cfb" | "aes128cfb" | "aes-128-cfb128" => Some(Cipher::Aes128Cfb),
+            "aes-256-cfb" | "aes256cfb" | "aes-256-cfb128" => Some(Cipher::Aes256Cfb),
             _ => None,
         }
     }
@@ -36,15 +54,583 @@ impl Cipher {
     /// Return the required key length in bytes for this cipher.
     pub fn key_len(&self) -> usize {
         match self {
-            Cipher::Chacha20Poly1305 => 32,
-            Cipher::Aes128Gcm => 16,
-            Cipher::Aes256Gcm => 32,
+            Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm | Cipher::Aes256Cfb => 32,
+            Cipher::Aes128Gcm | Cipher::Aes128Cfb => 16,
         }
     }
 
-    /// Return the nonce length in bytes (always 12 for AEAD ciphers used here).
+    /// Return the IV/nonce length in bytes.
+    ///
+    /// AEAD ciphers use a 12-byte nonce; CFB stream ciphers use a 16-byte IV
+    /// (one AES block).
+    pub fn iv_len(&self) -> usize {
+        match self {
+            Cipher::Chacha20Poly1305 | Cipher::Aes128Gcm | Cipher::Aes256Gcm => 12,
+            Cipher::Aes128Cfb | Cipher::Aes256Cfb => 16,
+        }
+    }
+
+    /// Return `true` when this is a legacy stream cipher (not AEAD).
+    pub fn is_stream(&self) -> bool {
+        matches!(self, Cipher::Aes128Cfb | Cipher::Aes256Cfb)
+    }
+
+    /// Return the nonce/IV length in bytes (alias of [`Self::iv_len`]).
     pub fn nonce_len(&self) -> usize {
-        12
+        self.iv_len()
+    }
+}
+
+// ─── Legacy stream cipher wrapper (AES-CFB-128) ───────────────────────────────
+
+/// AES-CFB-128 state for one direction of the Shadowsocks stream cipher.
+///
+/// Each call to [`CfbState::apply`] XORs the given data in-place using the
+/// AES-CFB-128 keystream and advances the feedback register.
+enum CfbState {
+    Aes128 {
+        cipher: Box<Aes128>,
+        feedback: [u8; 16],
+    },
+    Aes256 {
+        cipher: Box<Aes256>,
+        feedback: [u8; 16],
+    },
+}
+
+impl CfbState {
+    fn new_128(key: &[u8], iv: &[u8; 16]) -> Self {
+        use aes::cipher::generic_array::GenericArray;
+        let cipher = Box::new(Aes128::new(GenericArray::from_slice(key)));
+        CfbState::Aes128 {
+            cipher,
+            feedback: *iv,
+        }
+    }
+
+    fn new_256(key: &[u8], iv: &[u8; 16]) -> Self {
+        use aes::cipher::generic_array::GenericArray;
+        let cipher = Box::new(Aes256::new(GenericArray::from_slice(key)));
+        CfbState::Aes256 {
+            cipher,
+            feedback: *iv,
+        }
+    }
+
+    /// XOR `data` in-place with the AES-CFB-128 keystream.
+    ///
+    /// In CFB-128, the keystream block is `AES(feedback)`.  After XOR:
+    /// - **Encryption**: feedback ← ciphertext block (after XOR)
+    /// - **Decryption**: caller must save the *original* ciphertext block first
+    ///   and advance feedback to it.  This method handles both directions because
+    ///   the XOR itself is the same; only the feedback update differs.
+    ///
+    /// Returns a copy of the *input* `data` before XOR (used by the decryption
+    /// path to advance the feedback register to the ciphertext).
+    fn apply_encrypt(&mut self, data: &mut [u8]) {
+        match self {
+            CfbState::Aes128 { cipher, feedback } => cfb_apply(cipher.as_ref(), feedback, data),
+            CfbState::Aes256 { cipher, feedback } => cfb_apply(cipher.as_ref(), feedback, data),
+        }
+    }
+
+    fn apply_decrypt(&mut self, data: &mut [u8]) {
+        match self {
+            CfbState::Aes128 { cipher, feedback } => cfb_decrypt(cipher.as_ref(), feedback, data),
+            CfbState::Aes256 { cipher, feedback } => cfb_decrypt(cipher.as_ref(), feedback, data),
+        }
+    }
+}
+
+/// Apply AES-CFB-128 encryption in-place: `data ^= AES(feedback)`, then
+/// advance `feedback` to the resulting ciphertext.
+fn cfb_apply<C: BlockEncrypt>(cipher: &C, feedback: &mut [u8; 16], data: &mut [u8]) {
+    use aes::cipher::generic_array::GenericArray;
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut keystream = GenericArray::clone_from_slice(feedback);
+        cipher.encrypt_block(&mut keystream);
+        let block_len = (data.len() - offset).min(16);
+        for i in 0..block_len {
+            data[offset + i] ^= keystream[i];
+        }
+        // Feedback = ciphertext (data after XOR) for full blocks;
+        // partial last block does not update feedback (rare, safe default).
+        if block_len == 16 {
+            feedback.copy_from_slice(&data[offset..offset + 16]);
+        }
+        offset += block_len;
+    }
+}
+
+/// Apply AES-CFB-128 decryption in-place: save ciphertext first, then
+/// `plaintext ^= AES(feedback)`, advance `feedback` to the saved ciphertext.
+fn cfb_decrypt<C: BlockEncrypt>(cipher: &C, feedback: &mut [u8; 16], data: &mut [u8]) {
+    use aes::cipher::generic_array::GenericArray;
+    let mut offset = 0;
+    while offset < data.len() {
+        let mut keystream = GenericArray::clone_from_slice(feedback);
+        cipher.encrypt_block(&mut keystream);
+        let block_len = (data.len() - offset).min(16);
+        if block_len == 16 {
+            let mut ct = [0u8; 16];
+            ct.copy_from_slice(&data[offset..offset + 16]);
+            for i in 0..16 {
+                data[offset + i] ^= keystream[i];
+            }
+            *feedback = ct;
+        } else {
+            for i in 0..block_len {
+                data[offset + i] ^= keystream[i];
+            }
+        }
+        offset += block_len;
+    }
+}
+
+/// Tracks the incoming (server→client) decryption state.
+///
+/// For Shadowsocks stream ciphers, the server sends a random IV as the first
+/// 16 bytes of its response; decryption cannot start until those bytes arrive.
+enum DecState {
+    /// Still accumulating the server's IV; `key` and `is_256` are preserved
+    /// so that `CfbState` can be constructed once the full IV is received.
+    NeedIv {
+        key: Vec<u8>,
+        is_256: bool,
+        iv_buf: [u8; 16],
+        iv_read: usize,
+    },
+    Ready(Box<CfbState>),
+}
+
+/// Async stream adapter that transparently applies AES-CFB-128 encryption on
+/// writes and decryption on reads, wrapping the underlying Shadowsocks TCP
+/// connection.
+///
+/// Decryption is deferred until the first 16 bytes (the server's IV) have
+/// been received; after that, all subsequent reads are decrypted in-place.
+struct SsCfbStream {
+    inner: BoxStream,
+    enc: CfbState,
+    dec: DecState,
+    // Buffered raw bytes pulled from `inner` but not yet decrypted.
+    read_buf: BytesMut,
+    // Decrypted plaintext ready to be returned to the caller.
+    plain: Vec<u8>,
+    plain_off: usize,
+    // Encrypted frame pending write to `inner`.
+    write_pending: Vec<u8>,
+    write_offset: usize,
+}
+
+impl SsCfbStream {
+    fn new(inner: BoxStream, enc: CfbState, dec: DecState) -> Self {
+        SsCfbStream {
+            inner,
+            enc,
+            dec,
+            read_buf: BytesMut::new(),
+            plain: Vec::new(),
+            plain_off: 0,
+            write_pending: Vec::new(),
+            write_offset: 0,
+        }
+    }
+}
+
+impl AsyncRead for SsCfbStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+
+        loop {
+            // Serve buffered plaintext first.
+            if this.plain_off < this.plain.len() {
+                let n = (this.plain.len() - this.plain_off).min(buf.remaining());
+                buf.put_slice(&this.plain[this.plain_off..this.plain_off + n]);
+                this.plain_off += n;
+                return Poll::Ready(Ok(()));
+            }
+
+            // If we are in the NeedIv phase, try to complete the IV from read_buf.
+            if let DecState::NeedIv {
+                key,
+                is_256,
+                iv_buf,
+                iv_read,
+            } = &mut this.dec
+            {
+                while *iv_read < 16 && !this.read_buf.is_empty() {
+                    let needed = 16 - *iv_read;
+                    let available = this.read_buf.len().min(needed);
+                    iv_buf[*iv_read..*iv_read + available]
+                        .copy_from_slice(&this.read_buf[..available]);
+                    *iv_read += available;
+                    let _ = this.read_buf.split_to(available);
+                }
+                if *iv_read == 16 {
+                    let iv: [u8; 16] = *iv_buf;
+                    let cfb = if *is_256 {
+                        CfbState::new_256(key, &iv)
+                    } else {
+                        CfbState::new_128(key, &iv)
+                    };
+                    this.dec = DecState::Ready(Box::new(cfb));
+                    // Fall through to decrypt any remaining read_buf bytes.
+                    continue;
+                }
+                // Not enough data yet — pull more from the inner stream.
+            }
+
+            // Decrypt all available raw bytes (only when dec is Ready).
+            if !this.read_buf.is_empty() {
+                if let DecState::Ready(dec) = &mut this.dec {
+                    let mut chunk: Vec<u8> = this.read_buf.to_vec();
+                    this.read_buf.clear();
+                    dec.apply_decrypt(&mut chunk);
+                    this.plain = chunk;
+                    this.plain_off = 0;
+                    continue;
+                }
+            }
+
+            // Pull more bytes from the inner stream.
+            let mut tmp = [0u8; 8192];
+            let mut tmp_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = tmp_buf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.read_buf.extend_from_slice(filled);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsCfbStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+
+        // Drain any pending frame first.
+        while this.write_offset < this.write_pending.len() {
+            let n =
+                ready!(Pin::new(&mut this.inner)
+                    .poll_write(cx, &this.write_pending[this.write_offset..]))?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::other("ss-cfb: write 0")));
+            }
+            this.write_offset += n;
+        }
+        this.write_pending.clear();
+        this.write_offset = 0;
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        // Encrypt buf and queue.
+        let mut ct = buf.to_vec();
+        this.enc.apply_encrypt(&mut ct);
+        this.write_pending = ct;
+
+        while this.write_offset < this.write_pending.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_pending[this.write_offset..])
+            {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::other("ss-cfb: write 0")));
+                }
+                Poll::Ready(Ok(n)) => this.write_offset += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Ready(Ok(buf.len())),
+            }
+        }
+        this.write_pending.clear();
+        this.write_offset = 0;
+
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while this.write_offset < this.write_pending.len() {
+            let n =
+                ready!(Pin::new(&mut this.inner)
+                    .poll_write(cx, &this.write_pending[this.write_offset..]))?;
+            this.write_offset += n;
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+// ─── AEAD data stream wrapper ─────────────────────────────────────────────────
+
+/// Maximum plaintext bytes per Shadowsocks AEAD data chunk (14 bits per spec).
+const SS_AEAD_MAX_CHUNK: usize = 0x3FFF;
+/// AEAD authentication tag length.
+const SS_AEAD_TAG_LEN: usize = 16;
+
+/// Encode a 16-bit nonce counter as the 12-byte nonce used by AEAD ciphers.
+///
+/// The Shadowsocks AEAD spec stores the counter as a little-endian 96-bit
+/// integer, so the counter value occupies the first 2 bytes (for values
+/// that fit in u16).
+#[inline]
+fn nonce_from_u16(n: u16) -> [u8; 12] {
+    let mut b = [0u8; 12];
+    b[..2].copy_from_slice(&n.to_le_bytes());
+    b
+}
+
+/// Async stream wrapper that transparently AEAD-chunks writes and decodes
+/// incoming AEAD chunks on reads, providing the data-phase encryption for
+/// Shadowsocks AEAD connections.
+///
+/// The TX subkey and starting nonce counter are supplied at construction time
+/// (the header phase in [`connect`] consumes nonces 0 and 1, so the data phase
+/// starts at nonce 2).
+///
+/// On the RX side the server's random salt is read lazily from the first bytes
+/// of the inner stream; the RX subkey is derived once that salt is available.
+struct SsAeadStream {
+    inner: BoxStream,
+    cipher: Cipher,
+    key_len: usize,
+
+    // ── TX ────────────────────────────────────────────────────────────────
+    tx_subkey: Vec<u8>,
+    /// Next nonce counter for length encryption (data nonce = tx_nonce + 1).
+    tx_nonce: u16,
+    tx_pending: Vec<u8>,
+    tx_offset: usize,
+
+    // ── RX ────────────────────────────────────────────────────────────────
+    /// Master key retained until the server salt has been received.
+    rx_master_key: Vec<u8>,
+    /// How many server-salt bytes are still needed (counts down from key_len to 0).
+    rx_salt_needed: usize,
+    rx_subkey: Vec<u8>,
+    /// Next nonce counter for length decryption.
+    rx_nonce: u16,
+    /// Raw bytes buffered from the inner stream, not yet parsed into chunks.
+    rx_buf: BytesMut,
+    /// Decrypted plaintext ready to be served to callers.
+    rx_plain: Vec<u8>,
+    rx_plain_off: usize,
+}
+
+impl SsAeadStream {
+    fn new(
+        inner: BoxStream,
+        cipher: Cipher,
+        key_len: usize,
+        tx_subkey: Vec<u8>,
+        master_key: Vec<u8>,
+    ) -> Self {
+        SsAeadStream {
+            inner,
+            cipher,
+            key_len,
+            tx_subkey,
+            tx_nonce: 2, // nonces 0 and 1 used by the header in connect()
+            tx_pending: Vec::new(),
+            tx_offset: 0,
+            rx_master_key: master_key,
+            rx_salt_needed: key_len,
+            rx_subkey: Vec::new(),
+            rx_nonce: 0,
+            rx_buf: BytesMut::new(),
+            rx_plain: Vec::new(),
+            rx_plain_off: 0,
+        }
+    }
+}
+
+impl AsyncRead for SsAeadStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+
+        loop {
+            // 1. Serve buffered plaintext.
+            if this.rx_plain_off < this.rx_plain.len() {
+                let n = (this.rx_plain.len() - this.rx_plain_off).min(buf.remaining());
+                buf.put_slice(&this.rx_plain[this.rx_plain_off..this.rx_plain_off + n]);
+                this.rx_plain_off += n;
+                if this.rx_plain_off >= this.rx_plain.len() {
+                    this.rx_plain.clear();
+                    this.rx_plain_off = 0;
+                }
+                return Poll::Ready(Ok(()));
+            }
+
+            // 2. If we still need the server salt, consume it from rx_buf.
+            if this.rx_salt_needed > 0 {
+                let available = this.rx_buf.len().min(this.rx_salt_needed);
+                if available == 0 {
+                    // Pull more from inner below.
+                } else {
+                    let salt_chunk = this.rx_buf.split_to(available);
+                    // Accumulate salt bytes temporarily in rx_subkey (used as scratch).
+                    this.rx_subkey.extend_from_slice(&salt_chunk);
+                    this.rx_salt_needed -= available;
+                    if this.rx_salt_needed == 0 {
+                        // Full salt received — derive the RX subkey.
+                        let salt = std::mem::take(&mut this.rx_subkey);
+                        this.rx_subkey = hkdf_derive(&this.rx_master_key, &salt, this.key_len);
+                        this.rx_master_key.clear();
+                    }
+                    continue;
+                }
+            } else {
+                // 3. Try to decode an AEAD chunk from rx_buf.
+                let len_ct_size = 2 + SS_AEAD_TAG_LEN;
+                if this.rx_buf.len() >= len_ct_size {
+                    let len_nonce = nonce_from_u16(this.rx_nonce);
+                    let len_pt = aead_decrypt(
+                        this.cipher,
+                        &this.rx_subkey,
+                        &len_nonce,
+                        &this.rx_buf[..len_ct_size],
+                    )
+                    .map_err(|e| io::Error::other(format!("ss-aead rx len: {e}")))?;
+                    let data_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                    let total = len_ct_size + data_len + SS_AEAD_TAG_LEN;
+                    if this.rx_buf.len() >= total {
+                        let data_nonce = nonce_from_u16(this.rx_nonce.wrapping_add(1));
+                        let _ = this.rx_buf.split_to(len_ct_size);
+                        let data_ct = this.rx_buf.split_to(data_len + SS_AEAD_TAG_LEN);
+                        let plain =
+                            aead_decrypt(this.cipher, &this.rx_subkey, &data_nonce, &data_ct)
+                                .map_err(|e| io::Error::other(format!("ss-aead rx data: {e}")))?;
+                        this.rx_nonce = this.rx_nonce.wrapping_add(2);
+                        this.rx_plain = plain;
+                        this.rx_plain_off = 0;
+                        continue;
+                    }
+                }
+            }
+
+            // 4. Pull more bytes from the inner stream.
+            let mut tmp = [0u8; 8192];
+            let mut tmp_buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = tmp_buf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.rx_buf.extend_from_slice(filled);
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for SsAeadStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+
+        // Drain any pending ciphertext frame first.
+        while this.tx_offset < this.tx_pending.len() {
+            let n = ready!(
+                Pin::new(&mut this.inner).poll_write(cx, &this.tx_pending[this.tx_offset..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::other("ss-aead: write 0")));
+            }
+            this.tx_offset += n;
+        }
+        this.tx_pending.clear();
+        this.tx_offset = 0;
+
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+
+        // Limit plaintext to max chunk size.
+        let chunk = &buf[..buf.len().min(SS_AEAD_MAX_CHUNK)];
+        let data_len = chunk.len();
+
+        let len_nonce = nonce_from_u16(this.tx_nonce);
+        let data_nonce = nonce_from_u16(this.tx_nonce.wrapping_add(1));
+        this.tx_nonce = this.tx_nonce.wrapping_add(2);
+
+        let len_bytes = (data_len as u16).to_be_bytes();
+        let len_ct = aead_encrypt(this.cipher, &this.tx_subkey, &len_nonce, &len_bytes)
+            .map_err(|e| io::Error::other(format!("ss-aead tx len: {e}")))?;
+        let data_ct = aead_encrypt(this.cipher, &this.tx_subkey, &data_nonce, chunk)
+            .map_err(|e| io::Error::other(format!("ss-aead tx data: {e}")))?;
+
+        let frame_len = len_ct.len() + data_ct.len();
+        this.tx_pending = Vec::with_capacity(frame_len);
+        this.tx_pending.extend_from_slice(&len_ct);
+        this.tx_pending.extend_from_slice(&data_ct);
+
+        // Drain synchronously as far as possible; any remainder stays in tx_pending.
+        while this.tx_offset < this.tx_pending.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_pending[this.tx_offset..]) {
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::other("ss-aead: write 0")));
+                }
+                Poll::Ready(Ok(n)) => this.tx_offset += n,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => break,
+            }
+        }
+        if this.tx_offset >= this.tx_pending.len() {
+            this.tx_pending.clear();
+            this.tx_offset = 0;
+        }
+
+        Poll::Ready(Ok(data_len))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while this.tx_offset < this.tx_pending.len() {
+            let n = ready!(
+                Pin::new(&mut this.inner).poll_write(cx, &this.tx_pending[this.tx_offset..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::Error::other("ss-aead: flush write 0")));
+            }
+            this.tx_offset += n;
+        }
+        this.tx_pending.clear();
+        this.tx_offset = 0;
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        ready!(self.as_mut().poll_flush(cx))?;
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -137,6 +723,9 @@ pub fn aead_encrypt(
                 .map_err(|e| format!("encryption error: {}", e))?;
             Ok(ciphertext)
         }
+        Cipher::Aes128Cfb | Cipher::Aes256Cfb => {
+            unreachable!("aead_encrypt called with stream cipher")
+        }
     }
 }
 
@@ -183,6 +772,9 @@ pub fn aead_decrypt(
                 .decrypt(nonce, ciphertext)
                 .map_err(|e| format!("decryption error: {}", e))?;
             Ok(plaintext)
+        }
+        Cipher::Aes128Cfb | Cipher::Aes256Cfb => {
+            unreachable!("aead_decrypt called with stream cipher")
         }
     }
 }
@@ -237,7 +829,7 @@ pub fn encode_target_address(target: &super::Target) -> Vec<u8> {
 ///
 /// * `cipher` — AEAD cipher to use
 /// * `subkey` — per-session subkey derived from the master key and salt
-/// * `nonce` — 16-bit monotonically incrementing counter (LE-encoded into bytes 10..12)
+/// * `nonce` — 16-bit monotonically incrementing counter (LE-encoded into bytes 0..2 per spec)
 /// * `data` — plaintext payload
 ///
 /// # Errors
@@ -249,8 +841,7 @@ pub fn create_aead_chunk(
     nonce: u16,
     data: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[10..].copy_from_slice(&nonce.to_le_bytes());
+    let nonce_bytes = nonce_from_u16(nonce);
 
     let ciphertext = aead_encrypt(cipher, subkey, &nonce_bytes, data)?;
 
@@ -292,11 +883,7 @@ pub fn decrypt_aead_chunk(
     }
 
     let ciphertext = &chunk[2..2 + len];
-
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[10..].copy_from_slice(&nonce.to_le_bytes());
-
-    aead_decrypt(cipher, subkey, &nonce_bytes, ciphertext)
+    aead_decrypt(cipher, subkey, &nonce_from_u16(nonce), ciphertext)
 }
 
 /// Establish a Shadowsocks AEAD proxy tunnel over an existing stream.
@@ -304,11 +891,15 @@ pub fn decrypt_aead_chunk(
 /// Generates a random salt, derives the per-session subkey, encrypts and sends the
 /// target address header, then returns the stream ready for transparent forwarding.
 ///
+/// Also supports legacy stream ciphers (`aes-128-cfb`, `aes-256-cfb`): in that
+/// case a random 16-byte IV is sent, the target address is CFB-encrypted and
+/// written, and the returned stream transparently encrypts writes / decrypts reads.
+///
 /// # Arguments
 ///
 /// * `stream` — established TCP connection to the Shadowsocks server
 /// * `target` — ultimate destination the server should proxy to
-/// * `cipher_name` — AEAD cipher name (e.g. `"chacha20-ietf-poly1305"`)
+/// * `cipher_name` — cipher name (e.g. `"chacha20-ietf-poly1305"`, `"aes-256-cfb"`)
 /// * `password` — Shadowsocks password used for key derivation
 ///
 /// # Errors
@@ -327,6 +918,45 @@ pub async fn connect(
     let key_len = cipher.key_len();
     let master_key = evp_bytes_to_key(password.as_bytes(), key_len);
 
+    if cipher.is_stream() {
+        // ── Legacy stream cipher path (aes-{128,256}-cfb) ──────────────────────
+        // Wire format: [16-byte random IV] [CFB-encrypted(target_addr)] [CFB-encrypted(payload)…]
+        // Key derivation: EVP_BytesToKey (MD5 chain) — no HKDF.
+        let mut iv = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut iv);
+        stream
+            .write_all(&iv)
+            .await
+            .context("shadowsocks-cfb: send IV")?;
+
+        let is_256 = matches!(cipher, Cipher::Aes256Cfb);
+        let mut enc = if is_256 {
+            CfbState::new_256(&master_key, &iv)
+        } else {
+            CfbState::new_128(&master_key, &iv)
+        };
+
+        // Encrypt the target address in-place and write it.
+        let mut addr_data = encode_target_address(target);
+        enc.apply_encrypt(&mut addr_data);
+        stream
+            .write_all(&addr_data)
+            .await
+            .context("shadowsocks-cfb: send address")?;
+        stream.flush().await.context("shadowsocks-cfb: flush")?;
+
+        // Build DecState — the server's IV will be read lazily on the first read.
+        let dec = DecState::NeedIv {
+            key: master_key,
+            is_256,
+            iv_buf: [0u8; 16],
+            iv_read: 0,
+        };
+
+        return Ok(Box::new(SsCfbStream::new(stream, enc, dec)));
+    }
+
+    // ── AEAD path ──────────────────────────────────────────────────────────────
     let mut salt = vec![0u8; key_len];
     rand::thread_rng().fill_bytes(&mut salt);
 
@@ -336,7 +966,6 @@ pub async fn connect(
         .context("shadowsocks: send salt")?;
 
     let subkey = hkdf_derive(&master_key, &salt, key_len);
-
     let addr_data = encode_target_address(target);
 
     // Encrypted length field: 2 plaintext bytes + 16-byte tag.
@@ -345,16 +974,13 @@ pub async fn connect(
 
     {
         let len_bytes = (addr_data.len() as u16).to_be_bytes();
-        let nonce = [0u8; 12];
-        let encrypted_len = aead_encrypt(cipher, &subkey, &nonce, &len_bytes)
+        let encrypted_len = aead_encrypt(cipher, &subkey, &nonce_from_u16(0), &len_bytes)
             .map_err(|e| anyhow::anyhow!("shadowsocks: encrypt length: {}", e))?;
         header.extend_from_slice(&encrypted_len);
     }
 
     {
-        let mut nonce = [0u8; 12];
-        nonce[11] = 1;
-        let ciphertext = aead_encrypt(cipher, &subkey, &nonce, &addr_data)
+        let ciphertext = aead_encrypt(cipher, &subkey, &nonce_from_u16(1), &addr_data)
             .map_err(|e| anyhow::anyhow!("shadowsocks: encrypt address: {}", e))?;
         header.extend_from_slice(&ciphertext);
     }
@@ -363,10 +989,12 @@ pub async fn connect(
         .write_all(&header)
         .await
         .context("shadowsocks: send address header")?;
-
     stream.flush().await.context("shadowsocks: flush")?;
 
-    Ok(stream)
+    // Wrap stream: relay data must also be AEAD-chunked (nonces 0,1 used by header above).
+    Ok(Box::new(SsAeadStream::new(
+        stream, cipher, key_len, subkey, master_key,
+    )))
 }
 
 #[cfg(test)]

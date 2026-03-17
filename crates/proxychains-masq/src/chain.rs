@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
-    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    str::FromStr,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use anyhow::{bail, Context, Result};
+use futures::StreamExt as _;
 use indexmap::IndexMap;
 use rand::{rngs::OsRng, seq::SliceRandom};
 use tokio::{net::TcpStream, time::timeout};
@@ -49,7 +50,8 @@ pub enum ProxyType {
 #[derive(Debug, Clone)]
 pub struct ProxyEntry {
     pub proxy_type: ProxyType,
-    pub addr: IpAddr,
+    /// Hostname or IP address string.  Resolved to an IP lazily at connect time.
+    pub addr: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -108,8 +110,8 @@ impl Default for ChainConfig {
             proxies: Vec::new(),
             chain_type: ChainType::Dynamic,
             chain_len: 1,
-            chain_retries: 3,
-            connect_timeout: Duration::from_secs(10),
+            chain_retries: 10,
+            connect_timeout: Duration::from_secs(5),
             localnets: Vec::new(),
             dnats: Vec::new(),
             tls_skip_verify: false,
@@ -117,6 +119,14 @@ impl Default for ChainConfig {
         }
     }
 }
+
+/// How many proxies are raced in parallel per outer-loop attempt for
+/// single-hop `random` / `round-robin` chains.
+///
+/// With 8-second timeouts per dead server, `RACE_WIDTH = 8` lets one
+/// outer-loop iteration scan 8 candidates simultaneously in ≈8 s instead
+/// of the ≈64 s a sequential pass would take.
+const RACE_WIDTH: usize = 8;
 
 // ─── ChainEngine ─────────────────────────────────────────────────────────────
 
@@ -127,7 +137,7 @@ pub struct ChainEngine {
     rr_offset: AtomicUsize,
     /// Stable index mapping `(addr, port)` → position in `config.proxies`.
     /// Built once at construction; never mutated after that.
-    proxy_index: HashMap<(IpAddr, u16), usize>,
+    proxy_index: HashMap<(String, u16), usize>,
     /// Per-proxy failure counters, indexed by position in `config.proxies`.
     ///
     /// Using atomics instead of a `RwLock<HashMap>` means `live_proxy_refs`
@@ -141,11 +151,11 @@ pub struct ChainEngine {
 impl ChainEngine {
     /// Create a new engine from `config`.
     pub fn new(config: ChainConfig) -> Self {
-        let proxy_index: HashMap<(IpAddr, u16), usize> = config
+        let proxy_index: HashMap<(String, u16), usize> = config
             .proxies
             .iter()
             .enumerate()
-            .map(|(i, p)| ((p.addr, p.port), i))
+            .map(|(i, p)| ((p.addr.clone(), p.port), i))
             .collect();
         let failure_counts = (0..config.proxies.len())
             .map(|_| AtomicUsize::new(0))
@@ -268,10 +278,33 @@ impl ChainEngine {
         // Send without any drop-before-await gymnastics.
         let mut selected = pool;
         selected.shuffle(&mut OsRng);
-        selected.truncate(chain_len);
-        self.try_proxy_chain(&selected, target, "random")
-            .await
-            .context("random_chain")
+
+        if chain_len > 1 {
+            // Multi-hop chains must be sequential: each hop tunnels through the
+            // previous one, so there is nothing to race in parallel.
+            selected.truncate(chain_len);
+            return self
+                .try_proxy_chain(&selected, target, "random")
+                .await
+                .context("random_chain");
+        }
+
+        // Single-hop: race up to RACE_WIDTH candidates simultaneously and
+        // return the first success.  This amortises the per-dead-server timeout
+        // cost across RACE_WIDTH parallel probes per outer-loop iteration.
+        selected.truncate(RACE_WIDTH);
+        let mut futs: futures::stream::FuturesUnordered<_> = selected
+            .iter()
+            .map(|p| self.try_proxy_chain(std::slice::from_ref(p), target.clone(), "random"))
+            .collect();
+        let mut last_err = anyhow::anyhow!("random_chain: all candidates failed");
+        while let Some(result) = futs.next().await {
+            match result {
+                Ok(s) => return Ok(s),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err).context("random_chain")
     }
 
     async fn connect_round_robin(&self, target: Target) -> Result<BoxStream> {
@@ -359,22 +392,34 @@ impl ChainEngine {
     pub fn live_proxy_refs(&self) -> Vec<&ProxyEntry> {
         let threshold = self.config.proxy_dead_threshold;
         if threshold == 0 {
-            return self.config.proxies.iter().collect();
+            return self
+                .config
+                .proxies
+                .iter()
+                .filter(|p| proxy_config_valid(p))
+                .collect();
         }
         // Pre-allocate the full capacity so no realloc occurs when most/all
         // proxies are live (the common case).  The Vec may be slightly over-
         // allocated when some are dead, which is negligible.
         let mut live = Vec::with_capacity(self.config.proxies.len());
         for (i, p) in self.config.proxies.iter().enumerate() {
-            if self.failure_counts[i].load(Ordering::Relaxed) < threshold {
+            if proxy_config_valid(p) && self.failure_counts[i].load(Ordering::Relaxed) < threshold {
                 live.push(p);
             }
         }
         if live.is_empty() {
-            // All proxies exceeded the threshold; reset by returning the full list
-            // so the engine can keep working rather than silently failing forever.
-            tracing::debug!("all proxies marked dead — using full list as fallback");
-            self.config.proxies.iter().collect()
+            // All proxies exceeded the threshold; reset failure counts and return
+            // valid proxies so the engine can keep working rather than failing forever.
+            tracing::debug!("all proxies marked dead — resetting failure counts");
+            for count in &self.failure_counts {
+                count.store(0, Ordering::Relaxed);
+            }
+            self.config
+                .proxies
+                .iter()
+                .filter(|p| proxy_config_valid(p))
+                .collect()
         } else {
             live
         }
@@ -389,7 +434,7 @@ impl ChainEngine {
         if self.config.proxy_dead_threshold == 0 {
             return;
         }
-        let Some(&idx) = self.proxy_index.get(&(proxy.addr, proxy.port)) else {
+        let Some(&idx) = self.proxy_index.get(&(proxy.addr.clone(), proxy.port)) else {
             return;
         };
         let new_count = self.failure_counts[idx].fetch_add(1, Ordering::Relaxed) + 1;
@@ -404,9 +449,8 @@ impl ChainEngine {
 
     /// Attempt a single proxy chain through a pre-selected `window` of proxies.
     ///
-    /// Prints each hop to stderr immediately before attempting it, so the user
-    /// sees incremental progress in real time.  On failure the error marker is
-    /// appended to the same line before the newline is flushed.
+    /// The full progress line is buffered and printed as one atomic `eprintln!`
+    /// at the end, so concurrent parallel attempts do not interleave on stderr.
     async fn try_proxy_chain(
         &self,
         window: &[&ProxyEntry],
@@ -415,30 +459,51 @@ impl ChainEngine {
     ) -> Result<BoxStream> {
         debug_assert!(!window.is_empty());
 
-        // Print label and first hop before the TCP connect attempt.
-        eprint!(
+        let mut line = format!(
             "[proxychains-tun] {label} - {}:{}",
             window[0].addr, window[0].port
         );
-        let _ = std::io::stderr().flush();
 
-        let stream = match self.tcp_connect(window[0].addr, window[0].port).await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!(" <--socket error or timeout!");
-                tracing::debug!(
-                    "{label} tcp connect to {}:{} failed: {e:#}",
-                    window[0].addr,
-                    window[0].port
-                );
-                self.record_failure(window[0]);
-                return Err(e);
+        // QUIC-based protocols (Hysteria, Hysteria2, TUIC, WireGuard) open their
+        // own UDP transport inside `handshake` and immediately drop any stream
+        // passed to them.  Attempting a TCP connect to their port would always
+        // fail (they don't listen on TCP) or silently time out.
+        let stream: BoxStream = if is_self_routed(&window[0].proxy_type) {
+            let (dummy, _) = tokio::io::duplex(1);
+            Box::new(dummy)
+        } else {
+            match self.tcp_connect(&window[0].addr, window[0].port).await {
+                Ok(s) => s,
+                Err(e) => {
+                    line.push_str(" <--socket error or timeout!");
+                    eprintln!("{line}");
+                    tracing::debug!(
+                        "{label} tcp connect to {}:{} failed: {e:#}",
+                        window[0].addr,
+                        window[0].port
+                    );
+                    self.record_failure(window[0]);
+                    return Err(e);
+                }
             }
         };
 
-        match chain_from(stream, window, target, self.config.tls_skip_verify).await {
-            Ok(s) => Ok(s),
+        match chain_from(
+            &mut line,
+            stream,
+            window,
+            target,
+            self.config.tls_skip_verify,
+            self.config.connect_timeout,
+        )
+        .await
+        {
+            Ok(s) => {
+                eprintln!("{line}");
+                Ok(s)
+            }
             Err(e) => {
+                eprintln!("{line}");
                 tracing::debug!("{label} handshake error: {e:#}");
                 self.record_failure(window[0]);
                 Err(e)
@@ -446,7 +511,7 @@ impl ChainEngine {
         }
     }
 
-    async fn tcp_connect(&self, addr: IpAddr, port: u16) -> Result<BoxStream> {
+    async fn tcp_connect(&self, addr: &str, port: u16) -> Result<BoxStream> {
         let stream = timeout(
             self.config.connect_timeout,
             TcpStream::connect((addr, port)),
@@ -496,8 +561,53 @@ fn ipv6_match(a: Ipv6Addr, b: Ipv6Addr, prefix: u8) -> bool {
 }
 
 /// Build a [`Target`] pointing to `proxy`'s address (used as intermediate hop).
+/// Returns `false` for proxy entries that are missing required protocol fields
+/// and will therefore always fail at handshake time.  Such entries are filtered
+/// out of the live pool so they never consume a retry slot.
+fn proxy_config_valid(p: &ProxyEntry) -> bool {
+    match p.proxy_type {
+        // UUID is baked into the protocol framing — cannot connect without it.
+        ProxyType::Vless | ProxyType::Vmess => p.username.is_some(),
+        // Password is the sole authentication credential.
+        ProxyType::Trojan => p.username.is_some(),
+        // Cipher name (username) + pre-shared key (password) are both required.
+        ProxyType::ShadowSocks => p.username.is_some() && p.password.is_some(),
+        // UUID (username) + password are both required by the TUIC spec.
+        ProxyType::Tuic => p.username.is_some() && p.password.is_some(),
+        // Private key (username) + peer public key are both required.
+        ProxyType::WireGuard => p.username.is_some() && p.extra.contains_key("public-key"),
+        // All other types have no mandatory credential fields.
+        _ => true,
+    }
+}
+
+/// Returns `true` for protocols that open their own transport (QUIC / WireGuard)
+/// and therefore must not be preceded by a TCP connect.
+fn is_self_routed(t: &ProxyType) -> bool {
+    matches!(
+        t,
+        ProxyType::Hysteria | ProxyType::Hysteria2 | ProxyType::Tuic | ProxyType::WireGuard
+    )
+}
+
 fn hop_target(proxy: &ProxyEntry) -> Target {
-    Target::Ip(proxy.addr, proxy.port)
+    match IpAddr::from_str(&proxy.addr) {
+        Ok(ip) => Target::Ip(ip, proxy.port),
+        Err(_) => Target::Host(proxy.addr.clone(), proxy.port),
+    }
+}
+
+/// Resolve a hostname or IP string to a [`SocketAddr`] for protocols that
+/// require a concrete address at connect time (QUIC, WireGuard).
+async fn resolve_to_socket_addr(addr: &str, port: u16) -> Result<SocketAddr> {
+    if let Ok(ip) = IpAddr::from_str(addr) {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    tokio::net::lookup_host((addr, port))
+        .await
+        .with_context(|| format!("failed to resolve host: {addr:?}"))?
+        .next()
+        .with_context(|| format!("no addresses for host: {addr:?}"))
 }
 
 /// Perform the appropriate protocol handshake for `prev_proxy` to connect to `next_target`.
@@ -514,15 +624,10 @@ async fn handshake(
         ProxyType::Socks5 => socks5::connect(stream, &next_target, user, pass).await,
         ProxyType::Http => http::connect(stream, &next_target, user, pass).await,
         ProxyType::Https => {
-            https::connect(
-                stream,
-                &next_target,
-                user,
-                pass,
-                prev_proxy.addr,
-                tls_skip_verify,
-            )
-            .await
+            let proxy_ip = IpAddr::from_str(&prev_proxy.addr).with_context(|| {
+                format!("https proxy addr must be an IP: {:?}", prev_proxy.addr)
+            })?;
+            https::connect(stream, &next_target, user, pass, proxy_ip, tls_skip_verify).await
         }
         ProxyType::Raw => raw::connect(stream, &next_target).await,
         ProxyType::ShadowSocks => {
@@ -531,38 +636,71 @@ async fn handshake(
             shadowsocks::connect(stream, &next_target, cipher, password).await
         }
         ProxyType::Trojan => {
-            let password = pass.ok_or_else(|| anyhow::anyhow!("trojan: missing password"))?;
-            let sni = user.unwrap_or("localhost");
-            trojan::connect(stream, &next_target, password, sni, true).await
+            // Trojan URI: trojan://password@host:port — password is in the username field.
+            let password = user.ok_or_else(|| anyhow::anyhow!("trojan: missing password"))?;
+            let sni_raw = prev_proxy
+                .extra
+                .get("sni")
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let sni = if sni_raw.is_empty() || sni_raw.contains('/') {
+                prev_proxy.addr.as_str()
+            } else {
+                sni_raw
+            };
+            trojan::connect(
+                stream,
+                &next_target,
+                password,
+                sni,
+                &prev_proxy.extra,
+                tls_skip_verify,
+            )
+            .await
         }
         ProxyType::Vless => {
-            let uuid = pass.ok_or_else(|| anyhow::anyhow!("vless: missing uuid"))?;
-            let sni = user.unwrap_or("localhost");
-            vless::connect(stream, &next_target, uuid, sni, true).await
+            // VLESS URI: vless://uuid@host:port — UUID is in the username field.
+            let uuid = user.ok_or_else(|| anyhow::anyhow!("vless: missing uuid"))?;
+            let sni_raw = prev_proxy
+                .extra
+                .get("sni")
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let sni = if sni_raw.is_empty() || sni_raw.contains('/') {
+                prev_proxy.addr.as_str()
+            } else {
+                sni_raw
+            };
+            let cfg = vless::VlessConfig {
+                uuid,
+                sni,
+                skip_verify: tls_skip_verify,
+                proxy_host: &prev_proxy.addr,
+                proxy_port: prev_proxy.port,
+                extra: &prev_proxy.extra,
+            };
+            vless::connect(stream, &next_target, &cfg).await
         }
-        ProxyType::Vmess => {
-            let uuid = user.ok_or_else(|| anyhow::anyhow!("vmess: missing UUID (username)"))?;
-            vmess::connect(stream, &next_target, uuid).await
-        }
+        ProxyType::Vmess => vmess::connect(stream, &next_target, prev_proxy, tls_skip_verify).await,
         // QUIC-based protocols cannot be used as inner hops in a TCP chain.
         // They must be the first (and only) hop and use their own QUIC endpoint.
         ProxyType::Hysteria => {
-            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
             drop(stream);
-            hysteria::connect(proxy_addr, &next_target, prev_proxy).await
+            hysteria::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
         }
         ProxyType::Hysteria2 => {
-            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
             drop(stream);
-            hysteria2::connect(proxy_addr, &next_target, prev_proxy).await
+            hysteria2::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
         }
         ProxyType::Tuic => {
-            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
             drop(stream);
-            tuic::connect(proxy_addr, &next_target, prev_proxy).await
+            tuic::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
         }
         ProxyType::WireGuard => {
-            let proxy_addr = SocketAddr::new(prev_proxy.addr, prev_proxy.port);
+            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
             drop(stream);
             wireguard::connect(proxy_addr, &next_target, prev_proxy).await
         }
@@ -571,46 +709,60 @@ async fn handshake(
 
 /// Drive a pre-selected proxy window to `target`.
 ///
-/// `window[0]` is already TCP-connected and its address was printed by the
-/// caller.  This function prints each subsequent hop to stderr *before*
-/// attempting the handshake, then appends `OK` or `<--socket error or
-/// timeout!` and a newline once the outcome is known.
+/// All progress is appended to `line`; the caller is responsible for printing
+/// it atomically (via `eprintln!`) once this function returns.  Buffering
+/// avoids interleaved output when multiple chains are raced in parallel.
 async fn chain_from(
+    line: &mut String,
     mut stream: BoxStream,
     window: &[&ProxyEntry],
     target: Target,
     tls_skip_verify: bool,
+    handshake_timeout: Duration,
 ) -> Result<BoxStream> {
     for i in 0..window.len() - 1 {
-        // Print the next hop before attempting the handshake to reach it.
-        eprint!(" - {}:{}", window[i + 1].addr, window[i + 1].port);
-        let _ = std::io::stderr().flush();
-        match handshake(
-            stream,
-            window[i],
-            hop_target(window[i + 1]),
-            tls_skip_verify,
+        line.push_str(&format!(" - {}:{}", window[i + 1].addr, window[i + 1].port));
+        let outcome = timeout(
+            handshake_timeout,
+            handshake(
+                stream,
+                window[i],
+                hop_target(window[i + 1]),
+                tls_skip_verify,
+            ),
         )
-        .await
-        {
-            Ok(s) => stream = s,
-            Err(e) => {
-                eprintln!(" <--socket error or timeout!");
+        .await;
+        match outcome {
+            Err(_elapsed) => {
+                line.push_str(" <--timed out");
+                anyhow::bail!("handshake timed out");
+            }
+            Ok(Ok(s)) => stream = s,
+            Ok(Err(e)) => {
+                line.push_str(&format!(" <--{e:#}"));
                 return Err(e);
             }
         }
     }
 
     // Final handshake: the last proxy connects us to the actual target.
-    eprint!(" - {target}");
-    let _ = std::io::stderr().flush();
-    match handshake(stream, window[window.len() - 1], target, tls_skip_verify).await {
-        Ok(s) => {
-            eprintln!(" OK");
+    line.push_str(&format!(" - {target}"));
+    match timeout(
+        handshake_timeout,
+        handshake(stream, window[window.len() - 1], target, tls_skip_verify),
+    )
+    .await
+    {
+        Err(_elapsed) => {
+            line.push_str(" <--timed out");
+            anyhow::bail!("handshake timed out");
+        }
+        Ok(Ok(s)) => {
+            line.push_str(" OK");
             Ok(s)
         }
-        Err(e) => {
-            eprintln!(" <--socket error or timeout!");
+        Ok(Err(e)) => {
+            line.push_str(&format!(" <--{e:#}"));
             Err(e)
         }
     }

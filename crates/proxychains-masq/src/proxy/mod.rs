@@ -6,9 +6,13 @@ pub mod raw;
 pub mod shadowsocks;
 pub mod socks4;
 pub mod socks5;
+pub(crate) mod tls;
 pub mod trojan;
 pub mod tuic;
 pub mod vless;
+pub mod vless_grpc;
+pub mod vless_ws;
+pub mod vless_xhttp;
 pub mod vmess;
 pub mod wireguard;
 

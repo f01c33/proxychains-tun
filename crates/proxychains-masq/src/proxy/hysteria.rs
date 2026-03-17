@@ -61,9 +61,14 @@ impl ServerCertVerifier for SkipCertVerify {
 }
 
 /// Wraps a QUIC bidirectional stream as an [`AsyncRead`] + [`AsyncWrite`] stream.
+///
+/// Holds `_conn` and `_endpoint` to keep the UDP socket and QUIC connection
+/// alive for the relay's lifetime.
 struct QuicStream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    _conn: quinn::Connection,
+    _endpoint: quinn::Endpoint,
 }
 
 impl AsyncRead for QuicStream {
@@ -106,7 +111,7 @@ impl AsyncWrite for QuicStream {
 /// # Errors
 ///
 /// Returns an error if the endpoint cannot be created.
-pub fn build_quic_client_endpoint(skip_verify: bool) -> Result<Endpoint> {
+pub fn build_quic_client_endpoint(skip_verify: bool, proxy_addr: SocketAddr) -> Result<Endpoint> {
     let tls_config = if skip_verify {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -136,8 +141,12 @@ pub fn build_quic_client_endpoint(skip_verify: bool) -> Result<Endpoint> {
         .context("Failed to create QUIC client config")?;
     let client_config = ClientConfig::new(Arc::new(quic_config));
 
-    let mut endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))
-        .context("Failed to create QUIC client endpoint")?;
+    let bind_addr: SocketAddr = if proxy_addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let mut endpoint = Endpoint::client(bind_addr).context("QUIC client endpoint")?;
     endpoint.set_default_client_config(client_config);
 
     Ok(endpoint)
@@ -150,8 +159,10 @@ pub fn build_quic_client_endpoint(skip_verify: bool) -> Result<Endpoint> {
 /// * `proxy_addr` - UDP socket address of the Hysteria proxy server.
 /// * `target` - Destination host/port to forward to.
 /// * `entry` - Proxy configuration; `username` is used as the auth string.
-///   `extra["sni"]` overrides the TLS SNI (defaults to `"localhost"`).
+///   `extra["sni"]` overrides the TLS SNI (defaults to proxy hostname/IP).
 ///   `extra["skip-verify"]` set to `"true"` disables certificate validation.
+/// * `tls_skip_verify` - When `true`, skips TLS certificate verification
+///   (overrides `extra["skip-verify"]`; e.g. set by the CLI `-k` flag).
 ///
 /// # Returns
 ///
@@ -166,20 +177,23 @@ pub async fn connect(
     proxy_addr: SocketAddr,
     target: &Target,
     entry: &ProxyEntry,
+    tls_skip_verify: bool,
 ) -> Result<BoxStream> {
-    let skip_verify = entry
-        .extra
-        .get("skip-verify")
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    let sni = entry
-        .extra
-        .get("sni")
-        .map(String::as_str)
-        .unwrap_or("localhost");
+    let skip_verify = tls_skip_verify
+        || entry
+            .extra
+            .get("skip-verify")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+    let sni_raw = entry.extra.get("sni").map(String::as_str).unwrap_or("");
+    let sni = if sni_raw.is_empty() {
+        entry.addr.as_str()
+    } else {
+        sni_raw
+    };
     let auth_str = entry.username.as_deref().unwrap_or("");
 
-    let endpoint = build_quic_client_endpoint(skip_verify)?;
+    let endpoint = build_quic_client_endpoint(skip_verify, proxy_addr)?;
     let conn = endpoint
         .connect(proxy_addr, sni)
         .context("QUIC connect")?
@@ -234,5 +248,7 @@ pub async fn connect(
     Ok(Box::new(QuicStream {
         send: data_send,
         recv: data_recv,
+        _conn: conn,
+        _endpoint: endpoint,
     }))
 }

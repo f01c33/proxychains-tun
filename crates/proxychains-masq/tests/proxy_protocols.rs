@@ -12,8 +12,10 @@ use helpers::{
     echo_server, encode_wg_key, generate_wg_keypair, http_connect_server, shadowsocks_server,
     socks4_server, socks5_server, start_hysteria2_server, start_hysteria_server,
     start_quic_echo_server, start_tuic_server, start_wg_echo_server, tls_connect_server,
-    trojan_server, vless_server, vmess_server,
+    trojan_server, vless_grpc_server, vless_server, vless_ws_server, vless_xhttp_server,
+    vmess_server,
 };
+use indexmap::IndexMap;
 use proxychains_masq::chain::{ProxyEntry, ProxyType};
 use proxychains_masq::proxy::{
     http, https, hysteria, hysteria2, raw, shadowsocks, socks4, socks5, trojan, tuic, vless, vmess,
@@ -450,6 +452,7 @@ async fn test_trojan_connect_ipv4() {
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
         "testpassword",
         "localhost",
+        &IndexMap::new(),
         true,
     )
     .await
@@ -475,6 +478,7 @@ async fn test_trojan_connect_hostname() {
         &Target::Host("127.0.0.1".to_owned(), echo_port),
         "mypassword",
         "localhost",
+        &IndexMap::new(),
         true,
     )
     .await
@@ -496,12 +500,18 @@ async fn test_vless_connect_ipv4() {
     let proxy_port = vless_server("00112233445566778899aabbccddeeff", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let cfg = vless::VlessConfig {
+        uuid: "00112233445566778899aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &Default::default(),
+    };
     let mut stream = vless::connect(
         stream,
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
-        "00112233445566778899aabbccddeeff",
-        "localhost",
-        true,
+        &cfg,
     )
     .await
     .unwrap();
@@ -521,12 +531,18 @@ async fn test_vless_connect_hostname() {
     let proxy_port = vless_server("aabbccddeeff00112233445566778899", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let cfg = vless::VlessConfig {
+        uuid: "aabbccddeeff00112233445566778899",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &Default::default(),
+    };
     let mut stream = vless::connect(
         stream,
         &Target::Host("127.0.0.1".to_owned(), echo_port),
-        "aabbccddeeff00112233445566778899",
-        "localhost",
-        true,
+        &cfg,
     )
     .await
     .unwrap();
@@ -546,7 +562,7 @@ async fn test_vmess_connect_ipv4() {
     let proxy_port = vmess_server("b831381d-6324-4d53-ad4f-8cda48b30811", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
-    let mut stream = vmess::connect(
+    let mut stream = vmess::connect_aead(
         stream,
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
         "b831381d-6324-4d53-ad4f-8cda48b30811",
@@ -570,7 +586,7 @@ async fn test_vmess_connect_hostname() {
     let proxy_port = vmess_server("b831381d-6324-4d53-ad4f-8cda48b30811", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
-    let mut stream = vmess::connect(
+    let mut stream = vmess::connect_aead(
         stream,
         &Target::Host("localhost".to_owned(), echo_port),
         "b831381d-6324-4d53-ad4f-8cda48b30811",
@@ -591,7 +607,7 @@ async fn test_vmess_connect_hostname() {
 #[tokio::test]
 async fn test_hysteria_quic_endpoint_connects() {
     let server_addr = start_quic_echo_server().await;
-    let endpoint = hysteria::build_quic_client_endpoint(true).unwrap();
+    let endpoint = hysteria::build_quic_client_endpoint(true, server_addr).unwrap();
     let conn = endpoint
         .connect(server_addr, "localhost")
         .unwrap()
@@ -613,13 +629,13 @@ async fn test_hysteria_connect() {
     let entry = ProxyEntry {
         proxy_type: ProxyType::Hysteria,
         username: Some("myuuid".into()),
-        addr: proxy_addr.ip(),
+        addr: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
         password: None,
         extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
     };
     let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port);
-    let mut stream = hysteria::connect(proxy_addr, &target, &entry)
+    let mut stream = hysteria::connect(proxy_addr, &target, &entry, true)
         .await
         .unwrap();
     stream.write_all(b"hy1").await.unwrap();
@@ -638,13 +654,13 @@ async fn test_hysteria2_connect() {
     let entry = ProxyEntry {
         proxy_type: ProxyType::Hysteria2,
         username: Some("hy2password".into()),
-        addr: proxy_addr.ip(),
+        addr: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
         password: None,
         extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
     };
     let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port);
-    let mut stream = hysteria2::connect(proxy_addr, &target, &entry)
+    let mut stream = hysteria2::connect(proxy_addr, &target, &entry, true)
         .await
         .unwrap();
     stream.write_all(b"hy2-test").await.unwrap();
@@ -661,7 +677,7 @@ async fn test_hysteria2_connect_sni() {
     let entry = ProxyEntry {
         proxy_type: ProxyType::Hysteria2,
         username: Some("pw2".into()),
-        addr: proxy_addr.ip(),
+        addr: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
         password: None,
         extra: indexmap::indexmap! {
@@ -670,7 +686,7 @@ async fn test_hysteria2_connect_sni() {
         },
     };
     let target = Target::Host("localhost".into(), echo_port);
-    let mut stream = hysteria2::connect(proxy_addr, &target, &entry)
+    let mut stream = hysteria2::connect(proxy_addr, &target, &entry, true)
         .await
         .unwrap();
     stream.write_all(b"sni2").await.unwrap();
@@ -691,12 +707,14 @@ async fn test_tuic_connect() {
         proxy_type: ProxyType::Tuic,
         username: Some("550e8400-e29b-41d4-a716-446655440000".into()),
         password: Some("tuicpassword".into()),
-        addr: proxy_addr.ip(),
+        addr: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
         extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
     };
     let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port);
-    let mut stream = tuic::connect(proxy_addr, &target, &entry).await.unwrap();
+    let mut stream = tuic::connect(proxy_addr, &target, &entry, true)
+        .await
+        .unwrap();
     stream.write_all(b"tuic-v5").await.unwrap();
     let mut buf = [0u8; 7];
     stream.read_exact(&mut buf).await.unwrap();
@@ -712,7 +730,7 @@ async fn test_tuic_connect_bbr() {
         proxy_type: ProxyType::Tuic,
         username: Some("550e8400-e29b-41d4-a716-446655440000".into()),
         password: Some("pw".into()),
-        addr: proxy_addr.ip(),
+        addr: proxy_addr.ip().to_string(),
         port: proxy_addr.port(),
         extra: indexmap::indexmap! {
             "congestion-controller".into() => "bbr".into(),
@@ -720,7 +738,9 @@ async fn test_tuic_connect_bbr() {
         },
     };
     let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port);
-    let mut stream = tuic::connect(proxy_addr, &target, &entry).await.unwrap();
+    let mut stream = tuic::connect(proxy_addr, &target, &entry, true)
+        .await
+        .unwrap();
     stream.write_all(b"bbr").await.unwrap();
     let mut buf = [0u8; 3];
     stream.read_exact(&mut buf).await.unwrap();
@@ -760,7 +780,7 @@ async fn test_wireguard_connect_e2e() {
     let entry = ProxyEntry {
         proxy_type: ProxyType::WireGuard,
         username: Some(encode_wg_key(&client_priv)),
-        addr: server_addr.ip(),
+        addr: server_addr.ip().to_string(),
         port: server_addr.port(),
         password: None,
         extra: indexmap::indexmap! {
@@ -815,13 +835,19 @@ async fn test_vless_connect_dashed_uuid() {
     let proxy_port = vless_server("00112233445566778899aabbccddeeff", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
-    // Client sends dashed UUID — parse_vless_uuid strips the dashes before encoding.
+    // Client sends dashed UUID — parse_uuid strips the dashes before encoding.
+    let cfg = vless::VlessConfig {
+        uuid: "00112233-4455-6677-8899-aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &Default::default(),
+    };
     let mut stream = vless::connect(
         stream,
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
-        "00112233-4455-6677-8899-aabbccddeeff",
-        "localhost",
-        true,
+        &cfg,
     )
     .await
     .unwrap();
@@ -830,6 +856,110 @@ async fn test_vless_connect_dashed_uuid() {
     let mut buf = [0u8; 6];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"dashed");
+}
+
+// ─── VLESS over WebSocket ─────────────────────────────────────────────────────
+
+// VLESS protocol handshake (UUID + CONNECT header) over a WebSocket transport.
+#[tokio::test]
+async fn test_vless_ws_connect() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_ws_server("00112233445566778899aabbccddeeff", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "ws".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "00112233445566778899aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"ws-echo").await.unwrap();
+    let mut buf = [0u8; 7];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ws-echo");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// Hostname target over WebSocket transport.
+#[tokio::test]
+async fn test_vless_ws_connect_hostname() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_ws_server("aabbccddeeff00112233445566778899", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "websocket".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "aabbccddeeff00112233445566778899",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Host("127.0.0.1".to_owned(), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"ws-host").await.unwrap();
+    let mut buf = [0u8; 7];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ws-host");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// ─── VLESS over xhttp (SplitHTTP) ───────────────────────────────────────────
+
+// VLESS protocol handshake (UUID + CONNECT header) over the SplitHTTP transport.
+// Two separate TLS connections carry the upload (POST) and download (GET) legs.
+#[tokio::test]
+async fn test_vless_xhttp_connect() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_xhttp_server("11223344556677889900aabbccddeeff", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "xhttp".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "11223344556677889900aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"xhttp-data").await.unwrap();
+    let mut buf = [0u8; 10];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"xhttp-data");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
 
 // ─── Trojan wrong password ────────────────────────────────────────────────────
@@ -849,6 +979,7 @@ async fn test_trojan_wrong_password_errors() {
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
         "wrongpassword",
         "localhost",
+        &IndexMap::new(),
         true,
     )
     .await
@@ -920,7 +1051,7 @@ async fn test_vmess_large_payload() {
     let proxy_port = vmess_server("b831381d-6324-4d53-ad4f-8cda48b30811", hits.clone()).await;
 
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
-    let mut stream = vmess::connect(
+    let mut stream = vmess::connect_aead(
         stream,
         &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
         "b831381d-6324-4d53-ad4f-8cda48b30811",
@@ -989,4 +1120,109 @@ async fn test_socks5_large_payload() {
     let mut received = vec![0u8; 131072];
     stream.read_exact(&mut received).await.unwrap();
     assert_eq!(received, payload);
+}
+
+// ─── VLESS over gRPC ─────────────────────────────────────────────────────────
+
+// VLESS handshake over gRPC (GunService.Tun) with an IPv4 target.
+#[tokio::test]
+async fn test_vless_grpc_connect_ipv4() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_grpc_server("00112233445566778899aabbccddeeff", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "grpc".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "00112233445566778899aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"grpc-v4").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = [0u8; 7];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"grpc-v4");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// VLESS handshake over gRPC with a hostname target.
+#[tokio::test]
+async fn test_vless_grpc_connect_hostname() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_grpc_server("aabbccddeeff00112233445566778899", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "grpc".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "aabbccddeeff00112233445566778899",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Host("127.0.0.1".to_owned(), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"grpc-host").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = [0u8; 9];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"grpc-host");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+// Custom serviceName is reflected in the RPC path ("/myservice/Tun").
+#[tokio::test]
+async fn test_vless_grpc_service_name() {
+    let (echo_port, _) = echo_server().await;
+    let hits = Arc::new(AtomicU32::new(0));
+    let proxy_port = vless_grpc_server("11223344556677889900aabbccddeeff", hits.clone()).await;
+
+    let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
+    let mut extra = IndexMap::new();
+    extra.insert("type".to_string(), "grpc".to_string());
+    extra.insert("serviceName".to_string(), "myservice".to_string());
+    let cfg = vless::VlessConfig {
+        uuid: "11223344556677889900aabbccddeeff",
+        sni: "localhost",
+        skip_verify: true,
+        proxy_host: "127.0.0.1",
+        proxy_port,
+        extra: &extra,
+    };
+    let mut stream = vless::connect(
+        stream,
+        &Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port),
+        &cfg,
+    )
+    .await
+    .unwrap();
+
+    stream.write_all(b"grpc-svc").await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"grpc-svc");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

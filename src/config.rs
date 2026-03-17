@@ -2,7 +2,6 @@ use std::{
     env, fmt,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
-    str::FromStr,
 };
 
 use anyhow::{bail, Context, Result};
@@ -60,7 +59,8 @@ impl fmt::Display for ProxyType {
 #[derive(Debug, Clone)]
 pub struct ProxyEntry {
     pub proxy_type: ProxyType,
-    pub addr: IpAddr,
+    /// Hostname or IP address string; resolved to an IP at connect time.
+    pub addr: String,
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
@@ -72,7 +72,7 @@ impl Default for ProxyEntry {
     fn default() -> Self {
         ProxyEntry {
             proxy_type: ProxyType::Socks5,
-            addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            addr: "127.0.0.1".to_owned(),
             port: 1080,
             username: None,
             password: None,
@@ -127,11 +127,11 @@ impl Default for Config {
         Config {
             chain_type: ChainType::Dynamic,
             chain_len: 1,
-            chain_retries: 3,
+            chain_retries: 10,
             proxy_dead_threshold: 3,
             proxies: Vec::new(),
             dns_subnet: 224,
-            connect_timeout_ms: 10_000,
+            connect_timeout_ms: 5_000,
             read_timeout_ms: 4_000,
             quiet: false,
             localnets: Vec::new(),
@@ -177,9 +177,13 @@ pub fn parse_str(input: &str) -> Result<Config> {
         }
 
         if in_proxy_list {
-            let entry = parse_proxy_entry(line)
-                .with_context(|| format!("line {}: invalid proxy entry: {line:?}", lineno + 1))?;
-            cfg.proxies.push(entry);
+            match parse_proxy_entry(line) {
+                Ok(entry) => cfg.proxies.push(entry),
+                Err(e) => eprintln!(
+                    "proxychains-tun: skipping proxy on line {}: {e:#}",
+                    lineno + 1
+                ),
+            }
             continue;
         }
 
@@ -280,7 +284,7 @@ fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
     if s.contains("://") {
         return parse_proxy_uri(s);
     }
-    // Space/tab separated: type ip port [user [pass]]
+    // Space/tab separated: type host port [user [pass]]
     let mut parts = s.split_whitespace();
     let type_str = parts.next().context("missing proxy type")?;
     let host_str = parts.next().context("missing proxy host")?;
@@ -289,14 +293,13 @@ fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
     let password = parts.next().map(str::to_owned);
 
     let proxy_type = parse_proxy_type(type_str)?;
-    let addr = parse_host_to_ip(host_str)?;
     let port: u16 = port_str
         .parse()
         .with_context(|| format!("invalid port: {port_str:?}"))?;
 
     Ok(ProxyEntry {
         proxy_type,
-        addr,
+        addr: host_str.to_owned(),
         port,
         username,
         password,
@@ -304,50 +307,281 @@ fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
     })
 }
 
-fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
-    let (scheme, rest) = s.split_once("://").context("missing '://'")?;
+/// Percent-encode characters that are illegal in RFC 3987 IRIs but appear in
+/// real-world proxy share links (JSON in `extra={}`, spaces, `|`, etc.), and
+/// fix malformed `%XX` sequences (e.g. truncated `%2…`) by encoding the bare `%`.
+/// Valid `%XX` sequences are passed through unchanged. Non-ASCII codepoints are
+/// passed through unchanged — `Iri::parse` accepts them per RFC 3987.
+fn sanitize_proxy_uri(s: &str) -> String {
+    // Square brackets `[` / `]` are valid in the host position (IPv6 literals)
+    // but must be percent-encoded everywhere else (passwords, paths, query strings).
+    // Determine where the authority (host:port) section ends so we can encode `[`/`]`
+    // only outside it.  The authority begins after `://` and ends at the first
+    // unbracketed `/`, `?`, or `#`.  If there is no `://` treat the whole string
+    // as needing encoding.
+    let authority_end = s
+        .find("://")
+        .map(|scheme_end| {
+            let after = scheme_end + 3;
+            // Walk past the authority: skip an already-bracketed IPv6 host.
+            let mut depth = 0usize;
+            for (off, ch) in s[after..].char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => depth = depth.saturating_sub(1),
+                    '/' | '?' | '#' if depth == 0 => return after + off,
+                    _ => {}
+                }
+            }
+            s.len()
+        })
+        .unwrap_or(s.len());
 
-    if scheme == "vmess" {
-        return parse_vmess_uri(rest);
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    // Track byte offset alongside char index for the `authority_end` comparison.
+    let mut byte_off = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let ch_len = ch.len_utf8();
+        let past_authority = byte_off >= authority_end;
+        match ch {
+            '%' => {
+                // Pass through only valid %HH sequences; encode stray `%` as %25.
+                let h1_ok = chars.get(i + 1).is_some_and(|c| c.is_ascii_hexdigit());
+                let h2_ok = chars.get(i + 2).is_some_and(|c| c.is_ascii_hexdigit());
+                if h1_ok && h2_ok {
+                    out.push('%');
+                    out.push(chars[i + 1]);
+                    out.push(chars[i + 2]);
+                    i += 3;
+                    byte_off += 3;
+                } else {
+                    out.push_str("%25");
+                    i += 1;
+                    byte_off += 1;
+                }
+                continue;
+            }
+            ' ' => out.push_str("%20"),
+            '"' => out.push_str("%22"),
+            '{' => out.push_str("%7B"),
+            '}' => out.push_str("%7D"),
+            '|' => out.push_str("%7C"),
+            '\\' => out.push_str("%5C"),
+            '^' => out.push_str("%5E"),
+            '`' => out.push_str("%60"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            // Encode `[`/`]` only outside the authority (host) section.
+            // Inside the authority they form valid IPv6 literals.
+            '[' if past_authority => out.push_str("%5B"),
+            ']' if past_authority => out.push_str("%5D"),
+            _ => out.push(ch),
+        }
+        i += 1;
+        byte_off += ch_len;
     }
+    out
+}
 
-    let proxy_type = parse_proxy_type(scheme)?;
+/// Percent-encode extra `@` signs in the userinfo portion of a URI.
+///
+/// RFC 3986 §3.2.1 forbids literal `@` in the userinfo component (it must be
+/// encoded as `%40`).  Some share-link generators produce URIs with unencoded
+/// `@` inside the password, e.g. `hy2://user@pass@host:port`.  We keep only
+/// the *last* `@` in the authority as the true userinfo/host separator and
+/// encode all earlier ones.
+fn encode_at_in_userinfo(s: &str) -> String {
+    let Some(auth_start) = s.find("://").map(|i| i + 3) else {
+        return s.to_string();
+    };
+    let auth_end = s[auth_start..]
+        .find(['/', '?', '#'])
+        .map_or(s.len(), |i| auth_start + i);
+    let authority = &s[auth_start..auth_end];
 
-    let (userinfo, hostport) = if let Some(at) = rest.rfind('@') {
-        let ui = &rest[..at];
-        let hp = &rest[at + 1..];
-        (Some(ui), hp)
-    } else {
-        (None, rest)
+    let Some(last_at) = authority.rfind('@') else {
+        return s.to_string(); // no @ at all — nothing to do
     };
 
-    let (username, password) = match userinfo {
+    let userinfo = &authority[..last_at];
+    if !userinfo.contains('@') {
+        return s.to_string(); // only one @ total — nothing to encode
+    }
+
+    let encoded_userinfo = userinfo.replace('@', "%40");
+    format!(
+        "{}{}{}{}",
+        &s[..auth_start],
+        encoded_userinfo,
+        &authority[last_at..],
+        &s[auth_end..]
+    )
+}
+
+/// Wrap a bare (un-bracketed) IPv6 host in `[]` so the URI is RFC 3986-valid.
+///
+/// Many share-link generators omit the required brackets, producing URIs like
+/// `hy2://pw@2001:db8::1:8443` instead of `hy2://pw@[2001:db8::1]:8443`.
+/// This function detects the pattern and inserts the brackets before the URI
+/// is handed to the strict `Iri::parse` validator.
+fn bracket_bare_ipv6(s: &str) -> String {
+    // Locate the authority section (after "://").
+    let Some(auth_start) = s.find("://").map(|i| i + 3) else {
+        return s.to_string();
+    };
+
+    // The authority ends at the first '/', '?', or '#' (or at end-of-string).
+    let auth_end = s[auth_start..]
+        .find(['/', '?', '#'])
+        .map_or(s.len(), |i| auth_start + i);
+    let authority = &s[auth_start..auth_end];
+
+    // Find the last '@' to split userinfo from host:port.
+    let host_port = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+
+    // Already bracketed or no colon at all — nothing to do.
+    if host_port.starts_with('[') || !host_port.contains(':') {
+        return s.to_string();
+    }
+
+    // A single colon means plain `host:port` — not IPv6.
+    let colon_count = host_port.chars().filter(|&c| c == ':').count();
+    if colon_count < 2 {
+        return s.to_string();
+    }
+
+    // Multiple colons: assume IPv6 + port.  The last ':'-delimited segment is
+    // the port if it consists entirely of decimal digits and fits in u16.
+    let last_colon = host_port.rfind(':').unwrap();
+    let maybe_port = &host_port[last_colon + 1..];
+    if maybe_port.bytes().all(|b| b.is_ascii_digit()) && maybe_port.parse::<u16>().is_ok() {
+        let ipv6 = &host_port[..last_colon];
+        let userinfo_prefix = &s[auth_start..auth_start + (authority.len() - host_port.len())];
+        format!(
+            "{}{}[{}]:{}{}",
+            &s[..auth_start],
+            userinfo_prefix,
+            ipv6,
+            maybe_port,
+            &s[auth_end..]
+        )
+    } else {
+        s.to_string()
+    }
+}
+
+/// Try to interpret `s` as base64-encoded `cipher:password` (legacy SS share-link format).
+///
+/// Returns `Some((cipher, password))` when decoding and splitting succeeds, `None` otherwise.
+fn try_base64_split_credential(s: &str) -> Option<(String, String)> {
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(s))
+        .ok()?;
+    let text = std::str::from_utf8(&decoded).ok()?;
+    let (cipher, pw) = text.split_once(':')?;
+    Some((cipher.to_owned(), pw.to_owned()))
+}
+
+fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
+    use fluent_uri::Iri;
+
+    // VMess URIs carry opaque base64 data after the scheme, which may contain
+    // characters ('+', '/') invalid in an RFC 3986 authority component.
+    // Handle them before handing off to the generic URI parser.
+    if let Some(rest) = s.strip_prefix("vmess://") {
+        // Newer share-links use UUID-style format: `vmess://uuid@host:port?...`
+        // These are recognisable by the presence of '@' in the authority.
+        // Fall through to the generic parser which handles them identically to VLESS.
+        if !rest.contains('@') {
+            let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
+            return parse_vmess_uri(rest);
+        }
+    }
+
+    // Strip fragment (#label) before parsing — mix.txt files append country/tag labels.
+    // Also trim trailing whitespace that sometimes appears between the URI and the '#'.
+    let s = s.split_once('#').map_or(s, |(u, _)| u).trim_end();
+
+    // Unescape HTML entities that appear in some share-link generators
+    // (e.g. `&amp;` → `&`).  Only the subset that affects query strings matters.
+    let unescaped;
+    let s = if s.contains("&amp;") {
+        unescaped = s.replace("&amp;", "&");
+        &unescaped
+    } else {
+        s
+    };
+
+    // Percent-encode characters that are illegal in RFC 3987 IRIs but appear
+    // in real-world proxy share links (e.g. JSON in `extra={}` query params,
+    // spaces in path values, `|` separators).
+    let sanitized = sanitize_proxy_uri(s);
+    // Encode any extra '@' signs in the userinfo — RFC 3986 requires them as %40.
+    let at_fixed = encode_at_in_userinfo(&sanitized);
+    // Wrap bare IPv6 host addresses in brackets — many share-link generators
+    // omit the brackets required by RFC 3986, e.g. `hy2://pw@2001:db8::1:443`.
+    let bracketed = bracket_bare_ipv6(&at_fixed);
+    let s = bracketed.as_str();
+
+    // Use Iri::parse (RFC 3987) so that non-ASCII characters (emoji, CJK)
+    // in hostnames or query values are accepted instead of rejected.
+    let uri = Iri::parse(s).with_context(|| format!("invalid URI: {s:?}"))?;
+    let scheme = uri.scheme().as_str();
+    let proxy_type = parse_proxy_type(scheme)?;
+
+    let auth = uri.authority().context("missing authority in URI")?;
+
+    let (mut username, mut password) = match auth.userinfo() {
         None => (None, None),
         Some(ui) => {
-            if let Some((u, p)) = ui.split_once(':') {
-                (Some(u.to_owned()), Some(p.to_owned()))
+            let raw = ui.as_str();
+            if let Some((u, p)) = raw.split_once(':') {
+                (Some(urlencoding_decode(u)), Some(urlencoding_decode(p)))
             } else {
-                (Some(ui.to_owned()), None)
+                (Some(urlencoding_decode(raw)), None)
             }
         }
     };
 
-    let (host, port, extra) = if let Some((hp, query)) = hostport.rsplit_once('?') {
-        let (h, port_str) = hp.rsplit_once(':').context("missing ':port'")?;
-        let addr = parse_host_to_ip(h)?;
-        let port: u16 = port_str
-            .parse()
-            .with_context(|| format!("invalid port: {port_str:?}"))?;
-        let extra = parse_query_params(query);
-        (addr, port, extra)
-    } else {
-        let (h, port_str) = hostport.rsplit_once(':').context("missing ':port'")?;
-        let addr = parse_host_to_ip(h)?;
-        let port: u16 = port_str
-            .parse()
-            .with_context(|| format!("invalid port: {port_str:?}"))?;
-        (addr, port, IndexMap::new())
+    // ShadowSocks share links use the legacy `ss://BASE64(cipher:password)@host:port`
+    // format where the entire userinfo is a base64-encoded `cipher:password` string.
+    // Detect this by trying to base64-decode the username when no password was parsed.
+    if proxy_type == ProxyType::ShadowSocks && password.is_none() {
+        if let Some(ref user) = username {
+            if let Some((cipher, pw)) = try_base64_split_credential(user) {
+                username = Some(cipher);
+                password = Some(pw);
+            }
+        }
+    }
+
+    // Strip RFC 3986 brackets from IPv6 literals so IpAddr::from_str works later.
+    let host_raw = auth.host();
+    let host = host_raw
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host_raw)
+        .to_owned();
+
+    let port = match auth.port_to_u16().context("invalid port in URI")? {
+        Some(p) => p,
+        None => default_port(&proxy_type)
+            .with_context(|| format!("no port in URI and no standard default for {proxy_type}"))?,
     };
+
+    let extra = uri
+        .query()
+        .map(|q| parse_query_params(q.as_str()))
+        .unwrap_or_default();
 
     Ok(ProxyEntry {
         proxy_type,
@@ -357,6 +591,26 @@ fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
         password,
         extra,
     })
+}
+
+/// Returns the standard well-known port for a proxy type, used when no `:port`
+/// is specified in a URI.  Returns `None` for protocols with no standard port.
+fn default_port(proxy_type: &ProxyType) -> Option<u16> {
+    match proxy_type {
+        ProxyType::Socks4 | ProxyType::Socks5 => Some(1080),
+        ProxyType::Http => Some(8080),
+        ProxyType::Https => Some(8443),
+        ProxyType::ShadowSocks => Some(8388),
+        // Trojan, VLESS, VMess, Hysteria*, TUIC all default to 443 (HTTPS blend)
+        ProxyType::Trojan
+        | ProxyType::Vless
+        | ProxyType::Vmess
+        | ProxyType::Hysteria
+        | ProxyType::Hysteria2
+        | ProxyType::Tuic => Some(443),
+        ProxyType::WireGuard => Some(51820),
+        ProxyType::Raw => None,
+    }
 }
 
 fn parse_proxy_type(s: &str) -> Result<ProxyType> {
@@ -376,10 +630,6 @@ fn parse_proxy_type(s: &str) -> Result<ProxyType> {
         "wireguard" => Ok(ProxyType::WireGuard),
         other => bail!("unknown proxy type: {other:?}"),
     }
-}
-
-fn parse_host_to_ip(s: &str) -> Result<IpAddr> {
-    IpAddr::from_str(s).with_context(|| format!("invalid IP address: {s:?}"))
 }
 
 fn parse_query_params(query: &str) -> IndexMap<String, String> {
@@ -418,10 +668,26 @@ fn urlencoding_decode(s: &str) -> String {
 fn parse_vmess_uri(rest: &str) -> Result<ProxyEntry> {
     use base64::Engine;
 
-    let base64_str = rest.trim_end_matches('/');
+    // Some share-link generators append an emoji label or other non-base64 text
+    // directly after the base64 payload without a '#' separator.  Truncate at
+    // the first byte that cannot appear in a standard or URL-safe base64 alphabet.
+    let base64_end = rest
+        .find(
+            |c: char| !matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '+' | '/' | '-' | '_' | '='),
+        )
+        .unwrap_or(rest.len());
+    let raw = rest[..base64_end].trim_end_matches('/');
+    // Strip trailing `=` padding for NO_PAD decoders; also strip ALL `=` as a
+    // last resort because some generators insert padding mid-string.
+    let no_trail_pad = raw.trim_end_matches('=');
+    // Mid-string `=` padding: strip all `=` and retry as a last resort.
+    let no_pad = raw.replace('=', "");
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(base64_str)
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(base64_str))
+        .decode(no_trail_pad)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(no_trail_pad))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(raw))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&no_pad))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&no_pad))
         .context("failed to decode vmess base64")?;
 
     let json_str = String::from_utf8(decoded).context("vmess JSON not valid UTF-8")?;
@@ -436,7 +702,6 @@ fn parse_vmess_uri(rest: &str) -> Result<ProxyEntry> {
         .context("vmess: missing 'port'")?;
     let id = json["id"].as_str().context("vmess: missing 'id'")?;
 
-    let addr = parse_host_to_ip(add)?;
     let port: u16 = port_str.parse().context("vmess: invalid port")?;
 
     let mut extra = IndexMap::new();
@@ -452,6 +717,12 @@ fn parse_vmess_uri(rest: &str) -> Result<ProxyEntry> {
     if let Some(sni) = json["sni"].as_str() {
         extra.insert("sni".to_owned(), sni.to_owned());
     }
+    if let Some(path) = json["path"].as_str() {
+        extra.insert("path".to_owned(), path.to_owned());
+    }
+    if let Some(host) = json["host"].as_str() {
+        extra.insert("host".to_owned(), host.to_owned());
+    }
     if let Some(aid) = json["aid"]
         .as_str()
         .map(|s| s.to_owned())
@@ -462,7 +733,7 @@ fn parse_vmess_uri(rest: &str) -> Result<ProxyEntry> {
 
     Ok(ProxyEntry {
         proxy_type: ProxyType::Vmess,
-        addr,
+        addr: add.to_owned(),
         port,
         username: Some(id.to_owned()),
         password: None,
@@ -684,7 +955,7 @@ mod tests {
         assert_eq!(cfg.proxies.len(), 1);
         let p = &cfg.proxies[0];
         assert_eq!(p.proxy_type, ProxyType::Socks5);
-        assert_eq!(p.addr, "192.168.1.1".parse::<IpAddr>().unwrap());
+        assert_eq!(p.addr, "192.168.1.1");
         assert_eq!(p.port, 1080);
         assert_eq!(p.username.as_deref(), Some("alice"));
         assert_eq!(p.password.as_deref(), Some("secret"));
@@ -853,7 +1124,7 @@ mod tests {
         .unwrap();
         let p = &cfg.proxies[0];
         assert_eq!(p.proxy_type, ProxyType::ShadowSocks);
-        assert_eq!(p.addr, "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(p.addr, "1.2.3.4");
         assert_eq!(p.port, 8388);
         assert_eq!(p.username.as_deref(), Some("chacha20-ietf-poly1305"));
         assert_eq!(p.password.as_deref(), Some("mypassword"));
@@ -905,7 +1176,7 @@ mod tests {
         let cfg = parse_str(&line).unwrap();
         let p = &cfg.proxies[0];
         assert_eq!(p.proxy_type, ProxyType::Vmess);
-        assert_eq!(p.addr, "1.2.3.4".parse::<IpAddr>().unwrap());
+        assert_eq!(p.addr, "1.2.3.4");
         assert_eq!(p.port, 443);
         assert_eq!(
             p.username.as_deref(),
@@ -992,5 +1263,139 @@ mod tests {
             p.extra.get("allowed-ips").map(|s| s.as_str()),
             Some("0.0.0.0/0")
         );
+    }
+
+    // T-A08: Default ports used when no :port in URI
+    #[test]
+    fn test_default_port_socks5() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nsocks5://1.2.3.4").unwrap();
+        assert_eq!(cfg.proxies[0].port, 1080);
+    }
+
+    #[test]
+    fn test_default_port_http() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nhttp://1.2.3.4").unwrap();
+        assert_eq!(cfg.proxies[0].port, 8080);
+    }
+
+    #[test]
+    fn test_default_port_https() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nhttps://1.2.3.4").unwrap();
+        assert_eq!(cfg.proxies[0].port, 8443);
+    }
+
+    #[test]
+    fn test_default_port_ss() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nss://aes-128-gcm:pass@1.2.3.4").unwrap();
+        assert_eq!(cfg.proxies[0].port, 8388);
+    }
+
+    #[test]
+    fn test_default_port_trojan() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\ntrojan://secret@example.com").unwrap();
+        assert_eq!(cfg.proxies[0].port, 443);
+    }
+
+    #[test]
+    fn test_default_port_hy2() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nhy2://pw@1.2.3.4").unwrap();
+        assert_eq!(cfg.proxies[0].port, 443);
+    }
+
+    #[test]
+    fn test_default_port_wireguard() {
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\nwireguard://privkey@1.2.3.4?public-key=pubkey")
+                .unwrap();
+        assert_eq!(cfg.proxies[0].port, 51820);
+    }
+
+    #[test]
+    fn test_default_port_with_query_string() {
+        // No port before the '?'
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\ntrojan://secret@example.com?sni=example.com")
+                .unwrap();
+        assert_eq!(cfg.proxies[0].port, 443);
+        assert_eq!(
+            cfg.proxies[0].extra.get("sni").map(|s| s.as_str()),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn test_default_port_ipv6_bracket() {
+        // Brackets are stripped so IpAddr::from_str works at connect time.
+        let cfg = parse_str("strict_chain\n[ProxyList]\nsocks5://[::1]").unwrap();
+        assert_eq!(cfg.proxies[0].addr, "::1");
+        assert_eq!(cfg.proxies[0].port, 1080);
+    }
+
+    #[test]
+    fn test_ipv6_with_explicit_port() {
+        let cfg = parse_str("strict_chain\n[ProxyList]\nsocks5://[::1]:1080").unwrap();
+        assert_eq!(cfg.proxies[0].addr, "::1");
+        assert_eq!(cfg.proxies[0].port, 1080);
+    }
+
+    // T-A09: URIs with characters invalid in RFC 3987 (real-world share links)
+    #[test]
+    fn test_uri_with_json_in_extra_param() {
+        // `{` and `}` in query string from xhttp extra= parameter.
+        let cfg = parse_str(concat!(
+            "strict_chain\n[ProxyList]\n",
+            r#"vless://550e8400-e29b-41d4-a716-446655440000@example.com:443"#,
+            r#"?type=xhttp&extra={"scMaxEachPostBytes":1000000}"#
+        ))
+        .unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Vless);
+    }
+
+    #[test]
+    fn test_uri_with_space_in_path() {
+        // Space in path value (common in Tharuwa-style share links).
+        let cfg = parse_str(concat!(
+            "strict_chain\n[ProxyList]\n",
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:80",
+            "?path=/FREE By User&security=none&type=ws"
+        ))
+        .unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Vless);
+    }
+
+    #[test]
+    fn test_uri_with_pipe_separator() {
+        // `|` used as value separator in some share links.
+        let cfg = parse_str(concat!(
+            "strict_chain\n[ProxyList]\n",
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443",
+            "?security=none&host=a.com|b.com"
+        ))
+        .unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Vless);
+    }
+
+    #[test]
+    fn test_uri_trailing_space_ignored() {
+        // Trailing space after URI (seen in spx=/ <trailing space> entries).
+        let cfg = parse_str(concat!(
+            "strict_chain\n[ProxyList]\n",
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:443?spx=/ "
+        ))
+        .unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Vless);
+    }
+
+    #[test]
+    fn test_uri_truncated_percent_encoding() {
+        // `%2…` (truncated) from mix.txt lines where the URI was cut off mid-encode.
+        // The `…` (U+2026) is not a hex digit so `%2` is malformed; must not panic.
+        let cfg = parse_str(concat!(
+            "strict_chain\n[ProxyList]\n",
+            "vless://550e8400-e29b-41d4-a716-446655440000@example.com:1535",
+            "?extra=%7B%22key%22:100%2\u{2026}"
+        ))
+        .unwrap();
+        assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Vless);
     }
 }

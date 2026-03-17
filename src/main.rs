@@ -287,7 +287,7 @@ fn to_chain_config(cfg: &config::Config, tls_skip_verify: bool) -> ChainConfig {
         .iter()
         .map(|p| ProxyEntry {
             proxy_type: convert_proxy_type(&p.proxy_type),
-            addr: p.addr,
+            addr: p.addr.clone(),
             port: p.port,
             username: p.username.clone(),
             password: p.password.clone(),
@@ -344,13 +344,13 @@ fn convert_proxy_type(t: &config::ProxyType) -> ProxyType {
         config::ProxyType::Http => ProxyType::Http,
         config::ProxyType::Https => ProxyType::Https,
         config::ProxyType::Raw => ProxyType::Raw,
-        config::ProxyType::ShadowSocks => ProxyType::Raw,
-        config::ProxyType::Trojan => ProxyType::Raw,
-        config::ProxyType::Vless => ProxyType::Raw,
-        config::ProxyType::Vmess => ProxyType::Raw,
-        config::ProxyType::Hysteria => ProxyType::Raw,
-        config::ProxyType::Hysteria2 => ProxyType::Raw,
-        config::ProxyType::Tuic => ProxyType::Raw,
-        config::ProxyType::WireGuard => ProxyType::Raw,
+        config::ProxyType::ShadowSocks => ProxyType::ShadowSocks,
+        config::ProxyType::Trojan => ProxyType::Trojan,
+        config::ProxyType::Vless => ProxyType::Vless,
+        config::ProxyType::Vmess => ProxyType::Vmess,
+        config::ProxyType::Hysteria => ProxyType::Hysteria,
+        config::ProxyType::Hysteria2 => ProxyType::Hysteria2,
+        config::ProxyType::Tuic => ProxyType::Tuic,
+        config::ProxyType::WireGuard => ProxyType::WireGuard,
     }
 }

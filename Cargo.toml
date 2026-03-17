@@ -16,6 +16,7 @@ anyhow = "1"
 base64 = "0.22"
 caps = "0.5"
 clap = { version = "4", features = ["derive"] }
+fluent-uri = "0.4.1"
 indexmap = "2"
 netlink-packet-core = "0.8"
 netlink-packet-route = "0.29"

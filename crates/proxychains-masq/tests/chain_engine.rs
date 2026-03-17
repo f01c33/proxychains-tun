@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn socks5_proxy(addr: Ipv4Addr, port: u16) -> ProxyEntry {
     ProxyEntry {
         proxy_type: ProxyType::Socks5,
-        addr: IpAddr::V4(addr),
+        addr: addr.to_string(),
         port,
         username: None,
         password: None,

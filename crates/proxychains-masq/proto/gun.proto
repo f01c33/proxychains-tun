@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package gun;
+
+service GunService {
+  rpc Tun (stream Hunk) returns (stream Hunk);
+}
+
+message Hunk {
+  bytes data = 1;
+}

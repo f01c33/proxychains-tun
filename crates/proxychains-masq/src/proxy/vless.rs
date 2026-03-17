@@ -1,176 +1,238 @@
-use anyhow::{anyhow, Context, Result};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
-use rustls::{DigitallySignedStruct, SignatureScheme};
-use tokio::io::AsyncWriteExt;
-use tokio_rustls::TlsConnector;
+use anyhow::{Context, Result};
+use indexmap::IndexMap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{BoxStream, Target};
+use super::{tls, vless_grpc, vless_ws, vless_xhttp, BoxStream, Target};
 
-/// Parse a VLESS UUID string into 16 raw bytes.
+/// Configuration for a VLESS proxy connection.
 ///
-/// Accepts standard UUID format (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`),
-/// hex string without dashes (`xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx`), or a
-/// raw byte string (truncated/zero-padded to 16 bytes).
-fn parse_vless_uuid(uuid: &str) -> Result<Vec<u8>> {
-    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
-    if hex.len() == 32 {
-        (0..16)
-            .map(|i| {
-                u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-                    .with_context(|| format!("invalid UUID hex at byte {i}"))
-            })
-            .collect()
-    } else {
-        // Raw string fallback: truncate or zero-pad to 16 bytes.
-        let src = uuid.as_bytes();
-        let mut bytes = vec![0u8; 16];
-        bytes[..src.len().min(16)].copy_from_slice(&src[..src.len().min(16)]);
-        Ok(bytes)
-    }
+/// Consolidates the parameters that vary across transport types so the
+/// [`connect`] signature stays within the 5-parameter guideline.
+pub struct VlessConfig<'a> {
+    /// VLESS user UUID (dashed or 32-char hex).
+    pub uuid: &'a str,
+    /// TLS SNI hostname for the proxy connection.
+    pub sni: &'a str,
+    /// Skip TLS certificate verification.
+    pub skip_verify: bool,
+    /// Proxy hostname used for the upload TCP connection in xhttp mode.
+    pub proxy_host: &'a str,
+    /// Proxy port used for the upload TCP connection in xhttp mode.
+    pub proxy_port: u16,
+    /// Extra parameters from the VLESS URI query string (e.g. `type`, `path`, `host`).
+    pub extra: &'a IndexMap<String, String>,
 }
 
-/// Establish a VLESS proxy tunnel over an existing TLS-wrapped stream.
+/// Establish a VLESS proxy tunnel.
 ///
-/// Sends the VLESS handshake (UUID + version + CONNECT request) for `target`
-/// and returns the same stream ready for transparent data forwarding.
+/// Selects the appropriate transport based on `cfg.extra["type"]`:
+/// - `"xhttp"` / `"splithttp"`: SplitHTTP transport (GET download + POST upload)
+/// - anything else (default): raw TLS CONNECT
+///
+/// In both cases the VLESS protocol handshake (UUID + CONNECT request) is
+/// performed over the transport before returning the stream.
 ///
 /// # Arguments
 ///
-/// * `stream` — established TCP connection to the VLESS server
-/// * `target` — ultimate destination the server should proxy to
-/// * `uuid` — VLESS user UUID (standard dashed format or 32-char hex)
-/// * `sni` — SNI hostname for TLS negotiation
-/// * `_skip_verify` — TLS certificate verification is always skipped (insecure verifier)
+/// * `stream` — established TCP connection to the VLESS proxy server
+/// * `target` — destination the VLESS server should proxy to
+/// * `cfg` — VLESS connection parameters
 ///
 /// # Errors
 ///
-/// Returns an error if TLS negotiation fails, the UUID is malformed, or any
-/// write to the stream fails.
+/// Returns an error if the TLS handshake fails, the UUID is malformed, the
+/// transport cannot be established, or the VLESS server returns an unexpected
+/// response version.
 pub async fn connect(
     stream: BoxStream,
     target: &Target,
-    uuid: &str,
-    sni: &str,
-    _skip_verify: bool,
+    cfg: &VlessConfig<'_>,
 ) -> Result<BoxStream> {
-    let config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(std::sync::Arc::new(InsecureVerifier))
-        .with_no_client_auth();
+    let transport = cfg.extra.get("type").map(|s| s.as_str()).unwrap_or("tcp");
+    // TLS is disabled only when `security` is explicitly "none" or empty (the latter can
+    // occur in share-links with HTML-encoded ampersands: `security=&type=ws&…`).
+    // When the field is absent the practical default is TLS.
+    let use_tls = !matches!(
+        cfg.extra.get("security").map(|s| s.as_str()),
+        Some("none") | Some("")
+    );
+    let host_raw = cfg.extra.get("host").map(|s| s.as_str()).unwrap_or("");
+    let host_header = if host_raw.is_empty() {
+        cfg.sni
+    } else {
+        host_raw
+    };
+    let path = cfg.extra.get("path").map(|s| s.as_str()).unwrap_or("/");
 
-    let connector = TlsConnector::from(std::sync::Arc::new(config));
+    let uuid_bytes = parse_uuid(cfg.uuid).context("vless: parse UUID")?;
+    let header = build_request_header(&uuid_bytes, target);
 
-    let domain = rustls::pki_types::ServerName::try_from(sni.to_string())
-        .map_err(|_| anyhow!("invalid SNI"))?;
+    match transport {
+        "xhttp" | "splithttp" => {
+            let mut xhttp = vless_xhttp::connect(
+                stream,
+                cfg.proxy_host,
+                cfg.proxy_port,
+                cfg.sni,
+                path,
+                host_header,
+                use_tls,
+            )
+            .await?;
+            do_handshake(&mut xhttp, &header).await?;
+            Ok(Box::new(xhttp))
+        }
+        "ws" | "websocket" => {
+            let mut ws = vless_ws::connect(stream, cfg.sni, path, host_header, use_tls).await?;
+            do_handshake(&mut ws, &header).await?;
+            Ok(Box::new(ws))
+        }
+        "httpupgrade" => {
+            let mut hu =
+                vless_ws::connect_httpupgrade(stream, cfg.sni, path, host_header, use_tls).await?;
+            do_handshake(&mut hu, &header).await?;
+            Ok(hu)
+        }
+        // Raw TCP (explicit or absent type field).
+        "tcp" | "" => {
+            if use_tls {
+                let connector = tls::insecure_connector();
+                let domain = tls::server_name(cfg.sni).context("vless")?;
+                let mut tls_stream = connector
+                    .connect(domain, stream)
+                    .await
+                    .context("vless: TLS handshake")?;
+                do_handshake(&mut tls_stream, &header).await?;
+                Ok(Box::new(tls_stream))
+            } else {
+                // security=none: send VLESS header over the plain TCP stream.
+                let mut stream = stream;
+                do_handshake(&mut stream, &header).await?;
+                Ok(stream)
+            }
+        }
+        "grpc" => {
+            let service_name = cfg
+                .extra
+                .get("serviceName")
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let mut grpc =
+                vless_grpc::connect(stream, cfg.sni, service_name, host_header, use_tls).await?;
+            do_handshake(&mut grpc, &header).await?;
+            Ok(Box::new(grpc))
+        }
+        // Unsupported transports (h2, quic, kcp, …): bail so the chain engine
+        // records this proxy as failed and skips it on the next attempt.
+        other => anyhow::bail!("vless: unsupported transport type {:?}", other),
+    }
+}
 
-    let mut tls_stream = connector
-        .connect(domain, stream)
+// ─── VLESS protocol helpers ───────────────────────────────────────────────────
+
+/// Send the VLESS request header and read + validate the server response.
+///
+/// # Errors
+///
+/// Returns an error if the write fails, the read fails, or the server returns
+/// a response version other than `0x00` (indicating this is not a VLESS server).
+async fn do_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    header: &[u8],
+) -> Result<()> {
+    stream
+        .write_all(header)
         .await
-        .context("tls connect")?;
+        .context("vless: send request header")?;
+    stream.flush().await.context("vless: flush")?;
 
-    let uuid_bytes = parse_vless_uuid(uuid).context("vless: parse UUID")?;
-
-    tls_stream
-        .write_all(&uuid_bytes)
+    // Server response: [version 1B][addon_len 1B][addon_data addon_len B]
+    // The version byte MUST be 0x00; any other value means the remote is not a
+    // VLESS server (e.g. it returned an HTTP error) and the stream is corrupt.
+    let mut resp = [0u8; 2];
+    stream
+        .read_exact(&mut resp)
         .await
-        .context("vless: send uuid")?;
+        .context("vless: read response header")?;
+    anyhow::ensure!(
+        resp[0] == 0x00,
+        "vless: unexpected response version 0x{:02x} (not a VLESS server?)",
+        resp[0]
+    );
+    if resp[1] > 0 {
+        let mut addon = vec![0u8; resp[1] as usize];
+        stream
+            .read_exact(&mut addon)
+            .await
+            .context("vless: read response addon")?;
+    }
+    Ok(())
+}
 
-    // Version byte
-    tls_stream
-        .write_all(&[0x01])
-        .await
-        .context("vless: send version")?;
-
-    let (addr_type, addr_bytes) = match target {
+/// Build the binary VLESS v0 request header.
+///
+/// Format: `[0x00][UUID 16B][addon_len=0x00][cmd=0x01][port 2B BE][addr_type][addr]`
+///
+/// Address types: `0x01` = IPv4, `0x02` = domain (1-byte length prefix), `0x03` = IPv6.
+fn build_request_header(uuid_bytes: &[u8; 16], target: &Target) -> Vec<u8> {
+    let port_bytes = target.port().to_be_bytes();
+    let (addr_type, addr_bytes): (u8, Vec<u8>) = match target {
         Target::Ip(ip, _) => match ip {
-            std::net::IpAddr::V4(ipv4) => (0x01, ipv4.octets().to_vec()),
-            std::net::IpAddr::V6(ipv6) => (0x04, ipv6.octets().to_vec()),
+            std::net::IpAddr::V4(v4) => (0x01, v4.octets().to_vec()),
+            std::net::IpAddr::V6(v6) => (0x03, v6.octets().to_vec()),
         },
         Target::Host(host, _) => {
-            let mut bytes = vec![host.len() as u8];
-            bytes.extend_from_slice(host.as_bytes());
-            (0x03, bytes)
+            let mut b = vec![host.len() as u8];
+            b.extend_from_slice(host.as_bytes());
+            (0x02, b)
         }
     };
 
-    let port_bytes = target.port().to_be_bytes();
-
-    tls_stream
-        .write_all(&[0x01, addr_type])
-        .await
-        .context("vless: send cmd/atyp")?;
-    tls_stream
-        .write_all(&addr_bytes)
-        .await
-        .context("vless: send addr")?;
-    tls_stream
-        .write_all(&port_bytes)
-        .await
-        .context("vless: send port")?;
-    tls_stream.flush().await.context("vless: flush")?;
-
-    Ok(Box::new(tls_stream))
+    let mut h = Vec::with_capacity(1 + 16 + 1 + 1 + 2 + 1 + addr_bytes.len());
+    h.push(0x00); // version
+    h.extend_from_slice(uuid_bytes);
+    h.push(0x00); // addon length (no addons)
+    h.push(0x01); // command: TCP CONNECT
+    h.extend_from_slice(&port_bytes);
+    h.push(addr_type);
+    h.extend_from_slice(&addr_bytes);
+    h
 }
 
-#[derive(Debug)]
-struct InsecureVerifier;
-
-impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::RSA_PKCS1_SHA384,
-            SignatureScheme::RSA_PKCS1_SHA512,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-        ]
+/// Parse a VLESS UUID string into 16 raw bytes.
+///
+/// Accepts standard dashed UUID format (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`),
+/// 32-char hex without dashes, or a raw byte string (truncated/zero-padded to
+/// 16 bytes as a last-resort fallback).
+fn parse_uuid(uuid: &str) -> Result<[u8; 16]> {
+    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+    if hex.len() == 32 {
+        let mut out = [0u8; 16];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+                .with_context(|| format!("invalid UUID hex at byte {i}"))?;
+        }
+        Ok(out)
+    } else {
+        let src = uuid.as_bytes();
+        let mut out = [0u8; 16];
+        out[..src.len().min(16)].copy_from_slice(&src[..src.len().min(16)]);
+        Ok(out)
     }
 }
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_vless_uuid_dashed() {
-        let bytes = parse_vless_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+    fn test_parse_uuid_dashed() {
+        let bytes = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
         assert_eq!(
             bytes,
-            vec![
+            [
                 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
                 0xee, 0xff
             ]
@@ -178,38 +240,45 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_vless_uuid_hex32() {
-        let bytes = parse_vless_uuid("00112233445566778899aabbccddeeff").unwrap();
-        assert_eq!(
-            bytes,
-            vec![
-                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
-                0xee, 0xff
-            ]
-        );
-    }
-
-    #[test]
-    fn test_parse_vless_uuid_dashed_and_hex_produce_same_bytes() {
-        let dashed = parse_vless_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
-        let hex = parse_vless_uuid("00112233445566778899aabbccddeeff").unwrap();
+    fn test_parse_uuid_hex32() {
+        let dashed = parse_uuid("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let hex = parse_uuid("00112233445566778899aabbccddeeff").unwrap();
         assert_eq!(dashed, hex);
     }
 
     #[test]
-    fn test_parse_vless_uuid_raw_fallback_zero_pads() {
-        let bytes = parse_vless_uuid("hi").unwrap();
-        assert_eq!(bytes.len(), 16);
+    fn test_parse_uuid_raw_fallback_zero_pads() {
+        let bytes = parse_uuid("hi").unwrap();
         assert_eq!(&bytes[..2], b"hi");
         assert_eq!(&bytes[2..], &[0u8; 14]);
     }
 
     #[test]
-    fn test_parse_vless_uuid_invalid_hex_errors() {
-        let result = parse_vless_uuid("zz112233445566778899aabbccddeeff");
-        assert!(
-            result.is_err(),
-            "non-hex chars in 32-char string should error"
-        );
+    fn test_parse_uuid_invalid_hex_errors() {
+        assert!(parse_uuid("zz112233445566778899aabbccddeeff").is_err());
+    }
+
+    #[test]
+    fn test_build_request_header_ipv4() {
+        let uuid = [0u8; 16];
+        let target = Target::Ip("1.2.3.4".parse().unwrap(), 443);
+        let h = build_request_header(&uuid, &target);
+        // version=0, 16 uuid bytes, addon_len=0, cmd=1, port=[1,187], atyp=1, 4 octets
+        assert_eq!(h[0], 0x00);
+        assert_eq!(h[17], 0x00); // addon_len
+        assert_eq!(h[18], 0x01); // cmd CONNECT
+        assert_eq!(&h[19..21], &443u16.to_be_bytes());
+        assert_eq!(h[21], 0x01); // IPv4
+        assert_eq!(&h[22..], &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn test_build_request_header_domain() {
+        let uuid = [0u8; 16];
+        let target = Target::Host("example.com".to_owned(), 80);
+        let h = build_request_header(&uuid, &target);
+        assert_eq!(h[21], 0x02); // domain
+        assert_eq!(h[22], 11); // length of "example.com"
+        assert_eq!(&h[23..], b"example.com");
     }
 }

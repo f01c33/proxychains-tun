@@ -12,7 +12,7 @@ fn make_proxies(n: usize) -> Vec<ProxyEntry> {
     (0..n)
         .map(|i| ProxyEntry {
             proxy_type: ProxyType::Socks5,
-            addr: IpAddr::V4(Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8)),
+            addr: format!("10.0.{}.{}", i / 256, i % 256),
             port: 1080,
             username: None,
             password: None,

@@ -452,7 +452,7 @@ when `sni` is absent.
 
 ---
 
-## Phase 14: Hysteria (`crates/proxychains-masq/src/proxy/hysteria.rs`) ⏳ (pending QUIC)
+## Phase 14: Hysteria (`crates/proxychains-masq/src/proxy/hysteria.rs`) ✅
 
 New dependencies:
 ```toml
@@ -482,7 +482,7 @@ pub async fn connect(
 
 ---
 
-### T-F01 — QUIC endpoint setup `[needs-net]` ⏳
+### T-F01 — QUIC endpoint setup `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -508,7 +508,7 @@ Reuse `SkipCertVerify` from `https.rs`. Apply `rustls::ClientConfig` to a `quinn
 
 ---
 
-### T-F02 — `hysteria::connect()` handshake `[needs-net]` ⏳
+### T-F02 — `hysteria::connect()` handshake `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -578,7 +578,7 @@ datagram payload on send/receive.
 
 ---
 
-## Phase 15: Hysteria2 (`crates/proxychains-masq/src/proxy/hysteria2.rs`) ⏳ (pending QUIC)
+## Phase 15: Hysteria2 (`crates/proxychains-masq/src/proxy/hysteria2.rs`) ✅
 
 Hysteria2 uses QUIC + HTTP/3 CONNECT (MASQUE). Client sends an HTTP/3 CONNECT request
 on a QUIC stream targeting the proxy destination; the server responds `200` and then relays
@@ -593,7 +593,7 @@ response HEADERS frame status, then treat the stream as raw bytes.
 
 ---
 
-### T-G01 — `hysteria2::connect()` QUIC + HTTP/3 CONNECT `[needs-net]` ⏳
+### T-G01 — `hysteria2::connect()` QUIC + HTTP/3 CONNECT `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -628,7 +628,7 @@ async fn test_hysteria2_connect() {
 
 ---
 
-### T-G02 — Hysteria2 with SNI `[needs-net]` ⏳
+### T-G02 — Hysteria2 with SNI `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -659,7 +659,7 @@ async fn test_hysteria2_connect_sni() {
 
 ---
 
-## Phase 16: TUIC (`crates/proxychains-masq/src/proxy/tuic.rs`) ⏳ (pending QUIC)
+## Phase 16: TUIC (`crates/proxychains-masq/src/proxy/tuic.rs`) ✅
 
 TUIC v5 protocol over QUIC. Connection lifecycle:
 1. Open QUIC connection; immediately send a `Authenticate` packet on a unidirectional stream:
@@ -670,7 +670,7 @@ TUIC v5 protocol over QUIC. Connection lifecycle:
 
 ---
 
-### T-H01 — `tuic::connect()` handshake `[needs-net]` ⏳
+### T-H01 — `tuic::connect()` handshake `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -707,7 +707,7 @@ async fn test_tuic_connect() {
 
 ---
 
-### T-H02 — TUIC with BBR congestion controller `[needs-net]` ⏳
+### T-H02 — TUIC with BBR congestion controller `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -740,7 +740,7 @@ async fn test_tuic_connect_bbr() {
 
 ---
 
-## Phase 17: WireGuard (`crates/proxychains-masq/src/proxy/wireguard.rs`) ⏳ (pending boringtun)
+## Phase 17: WireGuard (`crates/proxychains-masq/src/proxy/wireguard.rs`) ✅
 
 New dependency:
 ```toml
@@ -766,7 +766,7 @@ pub async fn connect(
 
 ---
 
-### T-I01 — boringtun handshake `[needs-net]` ⏳
+### T-I01 — boringtun handshake `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -798,7 +798,7 @@ Parse base64-encoded keys from `entry.username` (private) and `entry.extra["publ
 
 ---
 
-### T-I02 — Virtual TCP socket over WireGuard `[needs-net]` ⏳
+### T-I02 — Virtual TCP socket over WireGuard `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -826,7 +826,7 @@ Reuse the smoltcp `Interface` + poll loop pattern from `tunnel.rs`.
 
 ---
 
-### T-I03 — `wireguard::connect()` end-to-end `[needs-net]` ⏳
+### T-I03 — `wireguard::connect()` end-to-end `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -979,10 +979,10 @@ T-B01 → T-B03   (ShadowSocks) ✅
 T-C01 → T-C02   (Trojan) ✅
 T-D01 → T-D02   (VLESS) ✅
 T-E01 → T-E03   (VMess - AEAD auth complete) ✅
-T-F01 → T-F03   (Hysteria) ⏳ (pending QUIC)
-T-G01 → T-G02   (Hysteria2) ⏳ (pending QUIC)
-T-H01 → T-H02   (TUIC) ⏳ (pending QUIC)
-T-I01 → T-I03   (WireGuard) ⏳ (pending boringtun)
+T-F01 → T-F02   (Hysteria) ✅  (T-F03 OBFS xplus deferred — needs custom quinn UDP socket)
+T-G01 → T-G02   (Hysteria2) ✅
+T-H01 → T-H02   (TUIC) ✅
+T-I01 → T-I03   (WireGuard) ✅
 T-J01 → T-J02   (chain engine integration) ✅
 T-K01 → T-K04   (quality gates) ✅
 ```
