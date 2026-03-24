@@ -870,6 +870,7 @@ async fn test_vless_ws_connect() {
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
     let mut extra = IndexMap::new();
     extra.insert("type".to_string(), "ws".to_string());
+    extra.insert("security".to_string(), "tls".to_string());
     let cfg = vless::VlessConfig {
         uuid: "00112233445566778899aabbccddeeff",
         sni: "localhost",
@@ -903,6 +904,7 @@ async fn test_vless_ws_connect_hostname() {
     let stream: BoxStream = Box::new(TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap());
     let mut extra = IndexMap::new();
     extra.insert("type".to_string(), "websocket".to_string());
+    extra.insert("security".to_string(), "tls".to_string());
     let cfg = vless::VlessConfig {
         uuid: "aabbccddeeff00112233445566778899",
         sni: "localhost",

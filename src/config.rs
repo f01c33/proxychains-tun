@@ -498,12 +498,16 @@ fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
     // characters ('+', '/') invalid in an RFC 3986 authority component.
     // Handle them before handing off to the generic URI parser.
     if let Some(rest) = s.strip_prefix("vmess://") {
+        // Strip the fragment label (#...) before checking for '@'.
+        // Some share-link generators append labels like `#channel@admin`; without
+        // this strip, the '@' in the fragment would incorrectly cause legacy
+        // base64 URIs to fall through to the generic parser and fail.
+        let rest_no_frag = rest.split_once('#').map_or(rest, |(r, _)| r);
         // Newer share-links use UUID-style format: `vmess://uuid@host:port?...`
-        // These are recognisable by the presence of '@' in the authority.
+        // These are recognisable by the presence of '@' in the authority (not fragment).
         // Fall through to the generic parser which handles them identically to VLESS.
-        if !rest.contains('@') {
-            let rest = rest.split_once('#').map_or(rest, |(r, _)| r);
-            return parse_vmess_uri(rest);
+        if !rest_no_frag.contains('@') {
+            return parse_vmess_uri(rest_no_frag);
         }
     }
 
@@ -1182,6 +1186,21 @@ mod tests {
             p.username.as_deref(),
             Some("550e8400-e29b-41d4-a716-446655440000")
         );
+    }
+
+    #[test]
+    fn test_parse_vmess_legacy_with_at_in_fragment() {
+        // Regression: `#label@channel` in the fragment must not be mistaken for
+        // a UUID-style authority, causing the legacy base64 path to be skipped.
+        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"add":"5.6.7.8","port":"8080","id":"aaaabbbb-cccc-dddd-eeee-ffffaaaabbbb","aid":"0","net":"tcp","type":"none"}"#,
+        );
+        let line = format!("strict_chain\n[ProxyList]\nvmess://{blob}#label@channel");
+        let cfg = parse_str(&line).unwrap();
+        let p = &cfg.proxies[0];
+        assert_eq!(p.proxy_type, ProxyType::Vmess);
+        assert_eq!(p.addr, "5.6.7.8");
+        assert_eq!(p.port, 8080);
     }
 
     // T-A05: Parse hy:// URIs and scheme aliases

@@ -67,6 +67,15 @@ pub fn verifying_connector() -> anyhow::Result<TlsConnector> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
+/// Return `true` when `port` is a well-known HTTPS/TLS port.
+///
+/// Includes the standard 443 plus Cloudflare's alternative HTTPS ports
+/// (2053, 2083, 2087, 2096, 8443).  Used to infer TLS usage from port
+/// when the proxy share-link does not include an explicit `security` parameter.
+pub fn is_tls_port(port: u16) -> bool {
+    matches!(port, 443 | 2053 | 2083 | 2087 | 2096 | 8443)
+}
+
 /// Parse a TLS [`ServerName`](rustls::pki_types::ServerName) from a string.
 ///
 /// Accepts hostnames and IP address literals.

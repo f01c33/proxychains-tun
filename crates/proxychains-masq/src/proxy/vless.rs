@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use indexmap::IndexMap;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{tls, vless_grpc, vless_ws, vless_xhttp, BoxStream, Target};
+use super::{tls, tls::is_tls_port, vless_grpc, vless_ws, vless_xhttp, BoxStream, Target};
 
 /// Configuration for a VLESS proxy connection.
 ///
@@ -49,13 +49,20 @@ pub async fn connect(
     cfg: &VlessConfig<'_>,
 ) -> Result<BoxStream> {
     let transport = cfg.extra.get("type").map(|s| s.as_str()).unwrap_or("tcp");
-    // TLS is disabled only when `security` is explicitly "none" or empty (the latter can
-    // occur in share-links with HTML-encoded ampersands: `security=&type=ws&…`).
-    // When the field is absent the practical default is TLS.
-    let use_tls = !matches!(
-        cfg.extra.get("security").map(|s| s.as_str()),
-        Some("none") | Some("")
-    );
+    // Determine whether to use TLS based on the `security` query parameter:
+    // - "none" or "" (empty, from HTML-encoded `&` splits) → plaintext
+    // - "tls" or "reality" → TLS (reality uses the same TLS stack in our implementation)
+    // - absent + WS/httpupgrade transport → infer from port (port 80 → plaintext, 443 → TLS).
+    //   Share-links for WS on port 80 often omit `security` when they mean plaintext.
+    // - absent + TCP/other transport → default to TLS (VLESS over raw TCP almost always uses TLS).
+    let use_tls = match cfg.extra.get("security").map(|s| s.as_str()) {
+        Some("none") | Some("") => false,
+        Some(_) => true,
+        None => match transport {
+            "ws" | "websocket" | "httpupgrade" => is_tls_port(cfg.proxy_port),
+            _ => true,
+        },
+    };
     let host_raw = cfg.extra.get("host").map(|s| s.as_str()).unwrap_or("");
     let host_header = if host_raw.is_empty() {
         cfg.sni

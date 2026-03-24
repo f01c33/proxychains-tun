@@ -324,19 +324,37 @@ pub async fn connect(
         .as_deref()
         .ok_or_else(|| anyhow!("vmess: missing UUID"))?;
     let transport = entry.extra.get("net").map(|s| s.as_str()).unwrap_or("tcp");
-    let security = entry.extra.get("tls").map(|s| s.as_str()).unwrap_or("none");
-    // "auto" is treated the same as "tls".  An empty value or "none" disables TLS.
-    let use_tls = matches!(security, "tls" | "auto");
-    let sni_raw = entry.extra.get("sni").map(|s| s.as_str()).unwrap_or("");
-    let sni = if sni_raw.is_empty() || sni_raw.contains('/') {
-        entry.addr.as_str()
-    } else {
-        sni_raw
+    // Legacy JSON uses the "tls" key; UUID-style share-links use "security".
+    // When neither is present, infer TLS from the port for WS/httpupgrade transports
+    // (same heuristic as the VLESS implementation).
+    let tls_val = entry
+        .extra
+        .get("tls")
+        .or_else(|| entry.extra.get("security"))
+        .map(|s| s.as_str());
+    let use_tls = match tls_val {
+        Some("tls") | Some("auto") => true,
+        Some(_) => false,
+        None => match transport {
+            "ws" | "websocket" | "httpupgrade" => tls::is_tls_port(entry.port),
+            _ => false,
+        },
     };
-    let path = entry.extra.get("path").map(|s| s.as_str()).unwrap_or("/");
+    // Resolve TLS SNI: sni param → host param → proxy address.
+    // Non-ASCII values (e.g. emoji watermarks injected by aggregators) are skipped.
+    let sni_raw = entry.extra.get("sni").map(|s| s.as_str()).unwrap_or("");
     let host_raw = entry.extra.get("host").map(|s| s.as_str()).unwrap_or("");
-    // Fall back to SNI when the share-link omits or blanks the host field.
-    let host_header = if host_raw.is_empty() { sni } else { host_raw };
+    let sni = [sni_raw, host_raw, entry.addr.as_str()]
+        .into_iter()
+        .find(|s| !s.is_empty() && s.is_ascii() && !s.contains('/'))
+        .unwrap_or(entry.addr.as_str());
+    let path = entry.extra.get("path").map(|s| s.as_str()).unwrap_or("/");
+    // WS Host header: prefer the explicit host param; fall back to sni.
+    let host_header = if !host_raw.is_empty() && host_raw.is_ascii() {
+        host_raw
+    } else {
+        sni
+    };
 
     let transport_stream: BoxStream = match transport {
         "ws" | "websocket" => {
