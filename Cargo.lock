@@ -1589,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "proxychains-masq"
-version = "0.1.5"
+version = "0.1.7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "proxychains-tun"
-version = "0.1.5"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
