@@ -6,7 +6,7 @@
 
 #### New proxy protocols
 - **Hysteria v1** (`hy://`) — QUIC-based protocol over UDP with obfuscation support
-- **Hysteria2** (`hy2://`) — HTTP/3 CONNECT over QUIC; supports `obfs=salamander`
+- **Hysteria2** (`hy2://`) — QUIC + HTTP/3; two-step handshake (`POST /auth` → `:status: 233`, then `TCPRequest` frames) with hand-rolled QPACK/Huffman, **verified against the real `hysteria` v2 server**
 - **TUIC v5** (`tuic://`) — QUIC multiplexed proxy with UUID/password auth
 - **WireGuard** (`wireguard://`) — boringtun kernel-free WireGuard via smoltcp virtual TCP stack
 
@@ -56,7 +56,54 @@
 - SNI validation: URL-shaped SNI values (e.g. `sni=t.me/channel`) fall back to the
   proxy hostname for Trojan, VLESS, and VMess; avoids `invalid SNI` errors at connect time
 
+#### TUN tunnel (`crates/proxychains-masq/src/tunnel.rs`)
+- **IPv6 egress through the TUN**: child netns and `child_setup` assign `fd00::1/64`
+  plus a default IPv6 route to tun0.  smoltcp's `any_ip` is IPv4-only and
+  `process_ipv6` drops any dst that is not exactly assigned, so each fresh v6
+  destination is registered as a dynamic `/128` on the interface while a flow
+  targets it (6 dynamic slots; smoltcp feature `iface-max-addr-count-8`, env
+  `SMOLTCP_IFACE_MAX_ADDR_COUNT` as escape hatch).  Reconciliation unregisters dead
+  dsts and retries failed registrations each poll pass and on new SYNs, so a full
+  `ip_addrs` list self-heals
+- **Abandoned-handshake reaper**: pending sockets stuck in `SYN_RECEIVED` past 30 s
+  (or closed by an RST race) are dropped — reclaims smoltcp socket slots and v6
+  registrations for handshakes that never complete (also fixes a pre-existing v4
+  socket-slot leak)
+- **QUIC proxy hops at any chain position**: inner QUIC hops (Hysteria/Hysteria2/
+  TUIC) ride the stream the preceding hop relayed via a loopback UDP bridge with
+  `[u16 BE len][datagram]` framing (`proxy/quic_stream.rs`, `connect_over_stream`)
+  — they never open a fresh local UDP socket, so they cannot bypass earlier hops;
+  inner WireGuard is rejected with a hard error (self-routed IP tunnel, first hop
+  only)
+- Tunnel E2E suite now covers multi-hop chains, dead-middle-hop failure surfacing
+  (fast RST via `sock.abort()`), v6 multi-destination slot reclamation, and a QUIC
+  inner hop through the real smoltcp → relay → chain datapath
+- **Full-binary smoke test** (`tests/binary_e2e.rs`): spawns the real
+  `proxychains-tun` binary with a generated config, a local SOCKS5 + echo server,
+  and a child that resolves a hostname through the binary's intercept DNS and
+  round-trips through the TUN — asserting config → `DnsMap` → relay wiring, the
+  fd-handoff/netlink/resolv-conf `child_setup` sequence, and `fork`/`execvp`;
+  env-gated (`RUN_BINARY_E2E=1`) and verified green in this sandbox
+- **Real-proxy matrix** (`scripts/proxy/matrix_real.sh`): end-to-end verification
+  against live external proxies — single-hop exits (ss/trojan/hy2), mixed-family
+  chains, QUIC-first chains, and a no-bypass probe asserting the observed exit IP
+  equals the last hop's single-hop exit. Verified PASS in this sandbox: 10 PASS /
+  0 FAIL / 1 SKIP (no live vless nodes in the pool at run time). See TESTING.md
+
 ### Changed
+- `proxy/hysteria2.rs`: full protocol rewrite for real-server interop — mandatory
+  auth stream (`POST /auth`, `Hysteria-Auth`, `Hysteria-CC-RX` → `:status: 233`), then
+  `TCPRequest` (`[varint 0x401]` + addr + padding) on a fresh stream; `TCPResponse`
+  (status + message + padding) consumed in full before relay; relay streams are raw
+  QUIC (no HTTP/3 DATA framing); QPACK field sections + RFC 7541 Huffman decode
+  hand-rolled (quic-go always Huffman-encodes; the sandbox registry lacks a usable
+  `h3` crate). Auth/CC-RX static indices corrected to RFC 9204 (POST=20, https=23).
+  `QuicStream` (raw relay + optional H3 control stream) shared with `hysteria.rs`
+- `proxy/hysteria.rs`: protocol rewrite to the v1.0.5 binary wire format — control
+  stream `[version=3][clientHello]`/`serverHello` and per-connection `clientRequest`/
+  `serverResponse`, ALPN `hysteria` required; the old JSON auth flow is gone. xplus
+  OBFS key semantics now match v1.0.5 exactly: the `obfs` config string IS the key
+  (`obfs-password` preferred when present, raw `obfs` value as fallback)
 - `proxy/vless.rs`: refactored around `VlessConfig` struct; transport dispatch now
   handles `tcp`, `ws`, `httpupgrade`, `grpc`, `xhttp`/`splithttp`
 - `proxy/vmess.rs`: transport dispatch mirrors VLESS; separate `Security` enum for
@@ -73,6 +120,27 @@
 - VMess parse errors for mid-string `=` padding characters
 - Shadowsocks `clippy::large_enum_variant`: `CfbState` variants boxed
 - Config loading: proxy lines with parse errors no longer abort load of subsequent proxies
+- Default fake-IP DNS subnet changed from `224.0.0.0/4` to `198.0.0.0/8` — 224/4 is
+  multicast, which Linux refuses to route to the TUN device, so TUN-based flows were
+  unreachable; 198/8 is unicast and routable
+- smoltcp v6 handling: packets to unassigned v6 destinations were silently dropped
+  (`process_ipv6` requires an exact `has_ip_addr` match; the `any_ip` doc comment
+  claiming v6 is unfiltered was outdated) — v6 flows now work by registering each
+  destination as a dynamic `/128`
+- `netlink::add_address` pushes `IFA_LOCAL` before `IFA_ADDRESS` (matching `ip -6 addr
+  add`), so the kernel creates the address's local `/128` route — verified byte-for-byte
+  against iproute2 via strace
+- `insecure=1` / `allowInsecure=1` share-link URI params now map to
+  `extra["skip-verify"]`, so self-signed pool nodes work without also passing `-k`
+  (an explicit `skip-verify` wins; `insecure=0` adds nothing)
+
+### Added
+- Hysteria v1 **xplus OBFS** support (`hy://…?obfs=xplus&obfs-password=…`): every QUIC
+  datagram is obfuscated as `[16B salt][payload XOR SHA256(key ‖ salt)]`, wire-identical to
+  `apernet/hysteria` v1.0.5. Implemented as `XplusUdpSocket`, a custom
+  `quinn::AsyncUdpSocket` (GSO/GRO-aware) plugged in via
+  `Endpoint::new_with_abstract_socket`; unit-tested round trips plus a two-sided QUIC
+  integration test (`test_hysteria_connect_obfs_xplus`)
 
 ## [0.1.5] — prior release
 

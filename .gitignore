@@ -1,7 +1,46 @@
+# ── Build outputs ────────────────────────────────────────────────────────────
 /target/
-proxychains.conf
 
-# Proxy lists and test configs with real proxy URIs
+# ── Tool / runtime caches (never tracked, keep out of history) ───────────────
+.cargo/
+.bun/
+.cache/
+.cargo-cache/
+.claude/
+.config/
+.local/
+.omp/
+node_modules/
+
+# ── Python bytecode ───────────────────────────────────────────────────────────
+__pycache__/
+*.pyc
+*.pyo
+
+# ── Logs ─────────────────────────────────────────────────────────────────────
+*.log
+
+# ── Proxy lists and test configs with real proxy URIs ────────────────────────
+proxychains.conf
 newprotocols.conf
 scripts/*.conf
 scripts/*.txt
+
+# ── Proxy-collector / e2e-matrix runtime data (scraped URIs, results, logs) ──
+scripts/proxy/*.txt
+scripts/proxy/*.log
+scripts/proxy/proxychains.conf
+
+# ── Local-only proxy collector (user keeps these out of the repo) ────────────
+scripts/proxy/criaListaProxy.py
+scripts/proxy/*coleta*.sh
+scripts/proxy/make_chains*.sh
+scripts/proxy/run_coletor.sh
+
+# ── Local-only tooling (mubeng go module cache, lab binaries/certs, protocol cfg)
+external/
+
+# ── Misc transient / editor files ────────────────────────────────────────────
+*.tmp
+*.swp
+*~

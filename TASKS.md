@@ -220,6 +220,54 @@ flow tasks.
 
 ---
 
+### T-30b — Tunnel relays IPv6 end-to-end `[needs-net]` ✅
+
+**GREEN**: Child netns and `child_setup` assign `fd00::1/64` + a default v6 route to
+tun0.  smoltcp's `any_ip` is IPv4-only and `process_ipv6` requires the dst to be
+exactly assigned (`has_ip_addr` is an exact match), so each fresh v6 destination is
+registered as a dynamic `/128` on the interface while a pending/active flow targets it
+(6 dynamic slots; smoltcp feature `iface-max-addr-count-8`, env
+`SMOLTCP_IFACE_MAX_ADDR_COUNT` as escape hatch).  Reconciliation unregisters dead dsts
+and retries failed registrations each poll pass and on new SYNs — a full `ip_addrs`
+list self-heals once a slot frees.
+
+---
+
+### T-30c — v6 address-list slots are reclaimed (no leak) `[needs-net]` ✅
+
+**GREEN**: 9 sequential connections to distinct fake v6 destinations
+(`fd00::3`…`fd00::9`, then `fd00::a`, `fd00::b`), each flow fully closed before the
+next — with a 6-slot dynamic pool, any leaked registration exhausts the list by the
+8th target and fails the connection.  A 30 s `SYN_RECEIVED` reaper also drops
+abandoned handshakes (also fixing the pre-existing v4 socket-slot leak).
+
+---
+
+### T-29b — Tunnel relays through a multi-hop chain `[needs-net]` ✅
+
+**GREEN**: Child → TUN → smoltcp → relay → SOCKS5-A → SOCKS5-B → echo; both hops are
+contacted exactly once (a bypass would leave hop 1 untouched).
+
+---
+
+### T-29c — Dead middle hop surfaces as a fast error `[needs-net]` ✅
+
+**GREEN**: Chain `[SOCKS5, closed-port]`: smoltcp completes the TCP handshake
+immediately, so the child's connect() succeeds; the relay failure → `sock.abort()`
+(RST) must surface at the read stage in < 5 s — never the 10 s read timeout, never a
+silent success.
+
+---
+
+### T-29d — QUIC inner hop through the real TUN datapath `[needs-net]` ✅
+
+**GREEN**: Chain `[SOCKS5-A, Hysteria2]` through the TUN: child → smoltcp → relay →
+SOCKS5-A → framed-Hy2 (QUIC over the stream hop 1 relayed) → echo.  `hits_A == 1`
+re-asserts the no-bypass contract — an inner QUIC hop must never open a fresh local
+UDP socket.
+
+---
+
 ## Phase 6: Namespace Orchestration (`src/`) ✅
 
 ### T-31 — mount::init_namespace does not propagate mounts `[needs-namespaces]` ✅
@@ -237,6 +285,15 @@ flow tasks.
 ### T-33 — netlink::add_address and set_up `[needs-namespaces]` ✅
 
 **GREEN**: Port `netlink::add_address()` and `netlink::set_up()` from oniux.
+
+**Extended (this session)**: the test now also exercises the binary's v6
+`child_setup` path — `add_address(tun0, fd00::1/64)` + `set_default_gateway(tun0,
+Inet6)` — asserting the address assignment via `ip -6 addr show`, the connected
+`/64` route, and the all-zero-dest default-route line in `/proc/net/ipv6_route`
+(hex derived from octets, no literals). Found and fixed a real bug: pushing
+`IFA_ADDRESS` before `IFA_LOCAL` silently drops the kernel's local `/128` route;
+`add_address` now pushes `Local` first, byte-matching `ip -6 addr add` (verified
+via strace), with a comment warning future cleanups not to reorder.
 
 ---
 
@@ -257,6 +314,15 @@ flow tasks.
 ### T-36 — End-to-end: curl through strict SOCKS5 chain ✅
 
 **GREEN**: Wire `main.rs` clone/namespace setup to `ProxyChainTunnel::create` and run.
+
+**Superseded by the automated binary smoke test** — `tests/binary_e2e.rs`
+(`binary_e2e_socks5_echo_through_tun`): spawns the real `proxychains-tun`
+binary with a generated config, a local SOCKS5 + echo server, and a python3
+child that resolves `e2e.test` through the binary's intercept DNS, connects
+through the TUN, and asserts the echo round-trip plus exactly one hit on the
+proxy and echo servers (no bypass).  Skips at runtime unless
+`RUN_BINARY_E2E=1` (requires `CLONE_NEWUSER|CLONE_NEWNET` and `/dev/net/tun`);
+verified green in this sandbox with the env var set.
 
 ---
 
@@ -460,14 +526,20 @@ quinn  = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
 ```
 
-Hysteria v1 protocol: QUIC connection; on the first stream the client sends a JSON auth
-message `{"auth": "<uuid>", "recv_window": 15728640, "recv_window_conn": 9437184, "auth_str": "<uuid>"}`,
-reads the server response `{"ok": true, ...}`, then for each TCP connection opens a new
-QUIC stream and writes a Hysteria TCP-request frame (QUIC stream ID + target host:port).
+Hysteria v1 protocol (verified against `apernet/hysteria` v1.0.5): QUIC connection
+with ALPN `hysteria`; the first stream is the control stream — client sends
+`[version=3][sendBPS u64 BE][recvBPS u64 BE][authLen u16 BE][auth]`, server replies
+`[ok u8][sendBPS u64 BE][recvBPS u64 BE][msgLen u16 BE][msg]` (the `Rate` must be
+non-zero or the server rejects the hello). Each TCP connection then opens a new QUIC
+stream and writes a `clientRequest`: `[udp u8=0][hostLen u16 BE][host][port u16 BE]`,
+reads the `serverResponse` `[ok u8][session u32 BE][msgLen u16 BE][msg]`, and relays.
 
-OBFS: if `entry.extra["obfs"] == "xplus"`, apply XOR-based obfuscation over UDP packets
-using HKDF-derived bytes from `obfs-password`. This is handled by `quinn`'s custom UDP
-socket layer.
+OBFS: if `entry.extra["obfs"]` is set, wrap every QUIC datagram as
+`[16B random salt][payload XOR SHA256(key ‖ salt)]` (v1.0.5 `pkg/obfs/xplus.go` — the
+`obfs` config string IS the key; there is no mode/param split). Our client prefers
+`extra["obfs-password"]` as the key and falls back to the raw `obfs` value, so both
+`?obfs=xplus&obfs-password=…` and bare `?obfs=xplus` (key "xplus") interop. This is
+handled by `quinn`'s custom UDP socket layer (`XplusUdpSocket`).
 
 QUIC-based protocols open their own UDP socket; they are **first-hop only** and cannot be
 chained over an existing TCP stream. The `connect` signature is:
@@ -544,7 +616,7 @@ async fn test_hysteria_connect() {
 
 ---
 
-### T-F03 — Hysteria echo round-trip with OBFS `[needs-net]` ⏳
+### T-F03 — Hysteria echo round-trip with OBFS `[needs-net]` ✅
 
 **RED**:
 ```rust
@@ -576,20 +648,39 @@ async fn test_hysteria_obfs_xplus() {
 from `obfs-password` via HKDF-SHA256 (reuse `hkdf` from Phase B). Apply XOR to each UDP
 datagram payload on send/receive.
 
+**GREEN (implemented)**: `XplusUdpSocket` in `hysteria.rs` wraps
+`quinn::runtime::AsyncUdpSocket` and XOR-obfuscates every datagram as
+`[16B random salt][payload XOR keystream]` with `keystream = SHA256(key ‖ salt)` — this
+matches the `apernet/hysteria` v1.0.5 reference (`pkg/obfs/xplus.go`) exactly, which uses
+SHA256(key‖salt) with a per-datagram salt rather than the HKDF sketch above. Plugged into
+quinn via `Endpoint::new_with_abstract_socket`; GRO/GSO batches are handled per datagram
+(each segment carries its own salt; `stride` shrinks by the salt length). Wired when
+`extra["obfs"] == "xplus"` (+ `extra["obfs-password"]`). Verified by 4 unit tests
+(keystream vector, round-trips, wire format, invalid datagrams) and
+`test_hysteria_connect_obfs_xplus`: a full QUIC round trip where **both** peers run through
+`XplusUdpSocket` (server helper `start_hysteria_obfs_server`).
+
 ---
 
 ## Phase 15: Hysteria2 (`crates/proxychains-masq/src/proxy/hysteria2.rs`) ✅
 
-Hysteria2 uses QUIC + HTTP/3 CONNECT (MASQUE). Client sends an HTTP/3 CONNECT request
-on a QUIC stream targeting the proxy destination; the server responds `200` and then relays
-bidirectionally.
+Hysteria2 protocol (verified against the real `hysteria` v2 server, `core/PROTOCOL.md`):
+QUIC + HTTP/3 with ALPN `h3`. Every connection MUST first authenticate on a dedicated
+bidirectional stream: `POST /auth` with `Host: hysteria`, `Hysteria-Auth: <password>` and
+`Hysteria-CC-RX: <uint>` headers; the server answers `:status: 233` (`StatusAuthOK`) on
+success and masquerades as a web server (404) on failure. TCP proxying then goes out on
+fresh bidirectional streams as a `TCPRequest` message:
+`[varint 0x401][varint addr_len]["host:port"][varint pad_len][padding]`; the server
+replies `TCPResponse` `[u8 status][varint msg_len][msg][varint pad_len][padding]` — the
+message+padding must be fully consumed even on success — and then relays raw bytes (no
+HTTP/3 DATA framing on relay streams).
 
-Auth is provided via the HTTP `Proxy-Authorization: Basic <base64(password:)>` header on
-the CONNECT request. The `password` comes from `entry.username` (no separate password slot).
-
-Use manual QUIC stream framing rather than a full `h3` crate dependency to keep the
-dependency tree small: send a minimal HEADERS frame with the CONNECT method, read the
-response HEADERS frame status, then treat the stream as raw bytes.
+The password comes from `entry.username` (no separate password slot). QPACK field
+sections are hand-rolled (RIC 0 / delta-base 0, static-table indexed lines + literal
+lines) with a vendored RFC 7541 Huffman table (`HUFFMAN_ENCODE`, verbatim from the `h2`
+crate) and a bit-trie decoder — quic-go's QPACK encoder always Huffman-encodes, so the
+response parser must Huffman-decode. A hand-rolled implementation is used because the
+sandbox registry mirror only resolves `h3 v0.0.8` (quinn 0.7 era, incompatible).
 
 ---
 
@@ -619,12 +710,14 @@ async fn test_hysteria2_connect() {
 ```
 
 **GREEN**: Implement `hysteria2::connect`:
-1. Reuse `build_quic_client_endpoint` from `hysteria.rs`.
-2. Open a bidirectional QUIC stream.
-3. Write a minimal HTTP/3 CONNECT HEADERS frame encoding `:method: CONNECT`,
-   `:authority: host:port`, and `Proxy-Authorization: Basic <base64(password:)>`.
-4. Read the response HEADERS frame; assert `:status: 200`.
-5. Return stream adapter as `BoxStream`.
+1. Reuse `build_quic_client_endpoint` from `hysteria.rs`; ALPN `h3`.
+2. Open a bidirectional stream; write the auth HEADERS frame (`POST /auth`,
+   `Host: hysteria`, `Hysteria-Auth`, `Hysteria-CC-RX`) and half-close.
+3. Decode the response QPACK field section; require `:status: 233`.
+4. Open a second bidirectional stream; write the `TCPRequest` frame (varint 0x401 +
+   addr + padding); read the full `TCPResponse` (status + message + padding).
+5. Return the raw QUIC stream as `BoxStream` (shared `QuicStream` from `hysteria.rs`;
+   the H3 control stream is kept alive via `_ctrl` to avoid RESET_STREAM).
 
 ---
 
@@ -979,7 +1072,7 @@ T-B01 → T-B03   (ShadowSocks) ✅
 T-C01 → T-C02   (Trojan) ✅
 T-D01 → T-D02   (VLESS) ✅
 T-E01 → T-E03   (VMess - AEAD auth complete) ✅
-T-F01 → T-F02   (Hysteria) ✅  (T-F03 OBFS xplus deferred — needs custom quinn UDP socket)
+T-F01 → T-F02   (Hysteria) ✅  (T-F03 OBFS xplus ✅ — implemented 2026-08-11, see GREEN above)
 T-G01 → T-G02   (Hysteria2) ✅
 T-H01 → T-H02   (TUIC) ✅
 T-I01 → T-I03   (WireGuard) ✅
@@ -991,7 +1084,7 @@ T-B01 → T-B03   (ShadowSocks)
 T-C01 → T-C02   (Trojan)
 T-D01 → T-D02   (VLESS)
 T-E01 → T-E03   (VMess)
-T-F01 → T-F03   (Hysteria, needs-net)
+T-F01 → T-F03   (Hysteria, needs-net) ✅
 T-G01 → T-G02   (Hysteria2, needs-net)
 T-H01 → T-H02   (TUIC, needs-net)
 T-I01 → T-I03   (WireGuard, needs-net)
