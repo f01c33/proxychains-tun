@@ -198,7 +198,7 @@ impl AsyncWrite for WsStream {
 
         // Encode buf as a masked binary WebSocket frame on the first call.
         if this.pending.is_empty() {
-            this.pending = encode_frame(buf);
+            encode_frame_to(&mut this.pending, buf);
             this.pending_offset = 0;
             this.pending_data_len = buf.len();
         }
@@ -490,33 +490,43 @@ async fn ws_upgrade(mut stream: BoxStream, path: &str, host_header: &str) -> Res
 
 // ─── Frame helpers ────────────────────────────────────────────────────────────
 
-/// Encode `payload` as a masked RFC 6455 binary frame (opcode 0x2, FIN=1).
-fn encode_frame(payload: &[u8]) -> Vec<u8> {
+/// Encode `payload` as a masked RFC 6455 binary frame (opcode 0x2, FIN=1),
+/// appending the frame to `out`.
+///
+/// `out` is only appended to, so the relay can reuse one buffer across
+/// writes (the caller clears it between frames).
+pub fn encode_frame_to(out: &mut Vec<u8>, payload: &[u8]) {
     let plen = payload.len();
-    let mut frame = Vec::with_capacity(10 + plen);
+    out.reserve(10 + plen);
 
-    frame.push(0x82); // FIN=1, opcode=binary(2)
+    out.push(0x82); // FIN=1, opcode=binary(2)
 
     // Payload length with the mask bit (0x80) set.
     if plen <= 125 {
-        frame.push(0x80 | plen as u8);
+        out.push(0x80 | plen as u8);
     } else if plen <= 65535 {
-        frame.push(0x80 | 126u8);
-        frame.extend_from_slice(&(plen as u16).to_be_bytes());
+        out.push(0x80 | 126u8);
+        out.extend_from_slice(&(plen as u16).to_be_bytes());
     } else {
-        frame.push(0x80 | 127u8);
-        frame.extend_from_slice(&(plen as u64).to_be_bytes());
+        out.push(0x80 | 127u8);
+        out.extend_from_slice(&(plen as u64).to_be_bytes());
     }
 
     // Random 4-byte masking key; client MUST mask (RFC 6455 §5.3).
     let mut mask = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut mask);
-    frame.extend_from_slice(&mask);
+    out.extend_from_slice(&mask);
 
     // Mask the payload.
     for (i, &b) in payload.iter().enumerate() {
-        frame.push(b ^ mask[i & 3]);
+        out.push(b ^ mask[i & 3]);
     }
+}
+
+/// Encode `payload` as a masked RFC 6455 binary frame into a fresh buffer.
+pub fn encode_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(10 + payload.len());
+    encode_frame_to(&mut frame, payload);
     frame
 }
 

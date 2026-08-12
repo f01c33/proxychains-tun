@@ -272,17 +272,13 @@ impl ChainEngine {
                 pool.len()
             );
         }
-        // OsRng reads directly from the OS entropy source (getrandom) on every
-        // call, guaranteeing different selections across runs and across
-        // connections within a run.  It is also Send, so the future remains
-        // Send without any drop-before-await gymnastics.
-        let mut selected = pool;
-        selected.shuffle(&mut OsRng);
 
         if chain_len > 1 {
-            // Multi-hop chains must be sequential: each hop tunnels through the
-            // previous one, so there is nothing to race in parallel.
-            selected.truncate(chain_len);
+            // Multi-hop: self-routed protocols (QUIC, WireGuard) can only be
+            // the FIRST hop — hops 2.. are drawn from the non-self-routed
+            // pool automatically (the user has no control over a randomized
+            // order, so a QUIC hop must never be picked for a later position).
+            let selected = select_random_chain(&pool, chain_len)?;
             return self
                 .try_proxy_chain(&selected, target, "random")
                 .await
@@ -292,6 +288,8 @@ impl ChainEngine {
         // Single-hop: race up to RACE_WIDTH candidates simultaneously and
         // return the first success.  This amortises the per-dead-server timeout
         // cost across RACE_WIDTH parallel probes per outer-loop iteration.
+        let mut selected = pool;
+        selected.shuffle(&mut OsRng);
         selected.truncate(RACE_WIDTH);
         let mut futs: futures::stream::FuturesUnordered<_> = selected
             .iter()
@@ -315,7 +313,25 @@ impl ChainEngine {
         }
         let n = pool.len();
         let offset = self.rr_offset.fetch_add(chain_len, Ordering::SeqCst) % n;
-        let selected: Vec<&ProxyEntry> = (0..chain_len).map(|i| pool[(offset + i) % n]).collect();
+        // Position 0 may be any type (QUIC/WireGuard first is valid); hops 2..
+        // must be non-self-routed (they dial their own UDP transport), so walk
+        // forward from the offset picking only those.
+        let mut selected: Vec<&ProxyEntry> = vec![pool[offset]];
+        let mut i = (offset + 1) % n;
+        while selected.len() < chain_len && i != offset {
+            let p = pool[i];
+            if !is_self_routed(&p.proxy_type) {
+                selected.push(p);
+            }
+            i = (i + 1) % n;
+        }
+        if selected.len() < chain_len {
+            bail!(
+                "round_robin_chain: need {} non-self-routed proxies for hops 2.., only {} available",
+                chain_len - 1,
+                selected.len() - 1
+            );
+        }
         self.try_proxy_chain(&selected, target, "round-robin")
             .await
             .context("round_robin_chain")
@@ -392,12 +408,9 @@ impl ChainEngine {
     pub fn live_proxy_refs(&self) -> Vec<&ProxyEntry> {
         let threshold = self.config.proxy_dead_threshold;
         if threshold == 0 {
-            return self
-                .config
-                .proxies
-                .iter()
-                .filter(|p| proxy_config_valid(p))
-                .collect();
+            let mut live = Vec::with_capacity(self.config.proxies.len());
+            live.extend(self.config.proxies.iter().filter(|p| proxy_config_valid(p)));
+            return live;
         }
         // Pre-allocate the full capacity so no realloc occurs when most/all
         // proxies are live (the common case).  The Vec may be slightly over-
@@ -464,10 +477,37 @@ impl ChainEngine {
             window[0].addr, window[0].port
         );
 
-        // QUIC-based protocols (Hysteria, Hysteria2, TUIC, WireGuard) open their
-        // own UDP transport inside `handshake` and immediately drop any stream
-        // passed to them.  Attempting a TCP connect to their port would always
-        // fail (they don't listen on TCP) or silently time out.
+        // Self-routed protocols (Hysteria, Hysteria2, TUIC, WireGuard) open
+        // their own UDP transport; a hop after the first would require the
+        // preceding hop to TCP-connect to a UDP-only server, which fails (or
+        // silently bypasses the chain).  A strict/dynamic chain that places
+        // one later is a configuration error — fail loudly BEFORE any
+        // connection is attempted, rather than dying mid-handshake.
+        //
+        // Exception: a QUIC hop may explicitly opt into riding the preceding
+        // hop's relayed stream (`extra["framing"]="stream"`) — the masq-to-masq
+        // stream-framing bridge (see `quic_stream`).  WireGuard cannot be
+        // framed and is always rejected after the first hop.
+        for (i, p) in window.iter().enumerate().skip(1) {
+            if is_self_routed(&p.proxy_type) {
+                let framed =
+                    is_quic(&p.proxy_type) && p.extra.get("framing").is_some_and(|v| v == "stream");
+                if !framed {
+                    let kind = if is_quic(&p.proxy_type) {
+                        "QUIC-based"
+                    } else {
+                        "self-routed (WireGuard)"
+                    };
+                    bail!(
+                        "{label}: proxy #{} ({}) is {kind} and can only be the first hop of a chain \
+                         (move it to the first position, or restrict the chain to one hop)",
+                        i + 1,
+                        p.addr
+                    );
+                }
+            }
+        }
+
         let stream: BoxStream = if is_self_routed(&window[0].proxy_type) {
             let (dummy, _) = tokio::io::duplex(1);
             Box::new(dummy)
@@ -588,6 +628,53 @@ fn is_self_routed(t: &ProxyType) -> bool {
         t,
         ProxyType::Hysteria | ProxyType::Hysteria2 | ProxyType::Tuic | ProxyType::WireGuard
     )
+}
+
+/// True for QUIC-based protocols (as opposed to WireGuard, which is also
+/// self-routed but a plain IP tunnel).  Used for error messages.
+fn is_quic(t: &ProxyType) -> bool {
+    matches!(
+        t,
+        ProxyType::Hysteria | ProxyType::Hysteria2 | ProxyType::Tuic
+    )
+}
+
+/// Randomly select `chain_len` proxies where hops 2.. are never self-routed
+/// (QUIC / WireGuard dial their own UDP transport and can only be the first
+/// hop).  The first hop may be any type.  Distinct picks only; fails loudly
+/// when the pool cannot supply enough non-self-routed proxies for hops 2..
+fn select_random_chain<'a>(
+    pool: &[&'a ProxyEntry],
+    chain_len: usize,
+) -> Result<Vec<&'a ProxyEntry>> {
+    let mut tail: Vec<&'a ProxyEntry> = pool
+        .iter()
+        .copied()
+        .filter(|p| !is_self_routed(&p.proxy_type))
+        .collect();
+    if tail.len() < chain_len - 1 {
+        bail!(
+            "need {} non-self-routed proxies for hops 2.., only {} available (live)",
+            chain_len - 1,
+            tail.len()
+        );
+    }
+    tail.shuffle(&mut OsRng);
+    let tail = &tail[..chain_len - 1];
+
+    // First hop: any type, excluding the ones already picked for the tail
+    // (pointer identity — the refs all come from the same pool Vec).
+    let mut first_pool: Vec<&'a ProxyEntry> = pool
+        .iter()
+        .copied()
+        .filter(|p| !tail.iter().any(|t| std::ptr::eq(*t, *p)))
+        .collect();
+    first_pool.shuffle(&mut OsRng);
+
+    let mut selected = Vec::with_capacity(chain_len);
+    selected.push(first_pool[0]);
+    selected.extend_from_slice(tail);
+    Ok(selected)
 }
 
 fn hop_target(proxy: &ProxyEntry) -> Target {
@@ -802,5 +889,87 @@ async fn self_routed_connect(
         ProxyType::Tuic => tuic::connect(proxy_addr, &target, proxy, tls_skip_verify).await,
         ProxyType::WireGuard => wireguard::connect(proxy_addr, &target, proxy).await,
         _ => unreachable!("non-self-routed type reached self_routed_connect"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(proxy_type: ProxyType) -> ProxyEntry {
+        ProxyEntry {
+            proxy_type,
+            addr: "127.0.0.1".to_owned(),
+            port: 1,
+            username: None,
+            password: None,
+            extra: IndexMap::new(),
+        }
+    }
+
+    #[test]
+    fn select_random_chain_never_puts_self_routed_after_first() {
+        let pool = [
+            entry(ProxyType::Socks5),
+            entry(ProxyType::Vmess),
+            entry(ProxyType::Hysteria2),
+            entry(ProxyType::Tuic),
+            entry(ProxyType::Trojan),
+        ];
+        let refs: Vec<&ProxyEntry> = pool.iter().collect();
+        for _ in 0..500 {
+            let sel = select_random_chain(&refs, 3).unwrap();
+            assert_eq!(sel.len(), 3);
+            for p in &sel[1..] {
+                assert!(
+                    !is_self_routed(&p.proxy_type),
+                    "hops 2.. must never be self-routed, got {:?}",
+                    p.proxy_type
+                );
+            }
+            // Distinct picks only.
+            let mut ids: Vec<usize> = sel.iter().map(|p| p as *const _ as usize).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), 3);
+        }
+    }
+
+    #[test]
+    fn select_random_chain_first_may_be_quic() {
+        // A QUIC proxy is allowed as hop 1; with enough non-self-routed for
+        // the tail, both orderings are reachable across draws.
+        let pool = [
+            entry(ProxyType::Hysteria2),
+            entry(ProxyType::Socks5),
+            entry(ProxyType::Vless),
+        ];
+        let refs: Vec<&ProxyEntry> = pool.iter().collect();
+        let mut quic_first = false;
+        let mut tcp_first = false;
+        for _ in 0..200 {
+            let sel = select_random_chain(&refs, 2).unwrap();
+            if is_self_routed(&sel[0].proxy_type) {
+                quic_first = true;
+            } else {
+                tcp_first = true;
+            }
+        }
+        assert!(quic_first, "QUIC as hop 1 must be selectable");
+        assert!(tcp_first, "TCP as hop 1 must be selectable");
+    }
+
+    #[test]
+    fn select_random_chain_bails_when_tail_too_small() {
+        // Only one non-self-routed proxy in the pool: a 3-hop chain cannot be
+        // built (hops 2.. need two), so selection must fail loudly.
+        let pool = [
+            entry(ProxyType::Hysteria2),
+            entry(ProxyType::Tuic),
+            entry(ProxyType::Socks5),
+        ];
+        let refs: Vec<&ProxyEntry> = pool.iter().collect();
+        let err = select_random_chain(&refs, 3).unwrap_err();
+        assert!(err.to_string().contains("non-self-routed"), "{err}");
     }
 }

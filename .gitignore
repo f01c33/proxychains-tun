@@ -44,3 +44,6 @@ external/
 *.tmp
 *.swp
 *~
+
+# ── Go module cache (grabber/collector tooling) ─────────────────────────────
+go/

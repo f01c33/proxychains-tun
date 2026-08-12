@@ -73,16 +73,20 @@ async fn send_handshake<S: AsyncWriteExt + Unpin>(
     password: &str,
     target: &Target,
 ) -> Result<()> {
-    let auth_hash = format!("{:x}", Sha224::digest(password.as_bytes()));
     stream
-        .write_all(auth_hash.as_bytes())
+        .write_all(&build_request_header(password, target))
         .await
-        .context("trojan: send auth")?;
-    stream
-        .write_all(b"\r\n")
-        .await
-        .context("trojan: send auth crlf")?;
+        .context("trojan: send header")?;
+    stream.flush().await.context("trojan: flush")?;
+    Ok(())
+}
 
+/// Build the Trojan request header:
+/// `[56 hex chars of SHA-224(password)]\r\n[0x01][addr_type][addr][port BE]\r\n`.
+///
+/// * `addr_type` — `0x01` IPv4, `0x03` domain (len-prefixed), `0x04` IPv6
+pub fn build_request_header(password: &str, target: &Target) -> Vec<u8> {
+    let auth_hash = format!("{:x}", Sha224::digest(password.as_bytes()));
     let port = target.port();
     let (addr_type, addr_bytes) = match target {
         Target::Ip(ip, _) => match ip {
@@ -96,22 +100,13 @@ async fn send_handshake<S: AsyncWriteExt + Unpin>(
         }
     };
 
-    stream
-        .write_all(&[0x01, addr_type])
-        .await
-        .context("trojan: send cmd/atyp")?;
-    stream
-        .write_all(&addr_bytes)
-        .await
-        .context("trojan: send addr")?;
-    stream
-        .write_all(&port.to_be_bytes())
-        .await
-        .context("trojan: send port")?;
-    stream
-        .write_all(b"\r\n")
-        .await
-        .context("trojan: send crlf")?;
-    stream.flush().await.context("trojan: flush")?;
-    Ok(())
+    let mut header = Vec::with_capacity(56 + 2 + 2 + addr_bytes.len() + 2 + 2);
+    header.extend_from_slice(auth_hash.as_bytes());
+    header.extend_from_slice(b"\r\n");
+    header.push(0x01);
+    header.push(addr_type);
+    header.extend_from_slice(&addr_bytes);
+    header.extend_from_slice(&port.to_be_bytes());
+    header.extend_from_slice(b"\r\n");
+    header
 }

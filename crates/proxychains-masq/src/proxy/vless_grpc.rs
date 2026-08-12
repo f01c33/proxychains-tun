@@ -16,21 +16,62 @@ include!(concat!(env!("OUT_DIR"), "/gun.rs"));
 
 // ─── gRPC frame helper ───────────────────────────────────────────────────────
 
-/// Encode `data` as a single gRPC DATA frame carrying a `Hunk` protobuf message.
+/// Number of bytes in the LEB128 varint encoding of `n`.
+fn varint_len(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Append the prost wire encoding of `Hunk { data }` (field 1, `bytes`) to `out`.
+///
+/// The `gun.proto` message is a single `bytes data = 1;` field, so the wire
+/// encoding is `[0x0A][varint data.len()][data]` — hand-written here to avoid
+/// the prost allocation. Byte-identical to `Hunk::encode_to_vec` (asserted by
+/// `test_grpc_hand_encoded_matches_prost`).
+fn append_hunk(out: &mut Vec<u8>, data: &[u8]) {
+    out.push(0x0A); // field 1, wire type 2 (length-delimited)
+    let mut len = data.len();
+    loop {
+        let mut b = (len & 0x7F) as u8;
+        len >>= 7;
+        if len != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(data);
+}
+
+/// Encode `data` as a gRPC DATA frame carrying a `Hunk` protobuf message,
+/// appending the frame to `out`.
 ///
 /// Wire layout:
 /// ```text
 /// [compressed-flag: 0x00][message-length: 4B BE][prost-encoded Hunk { data }]
 /// ```
-fn encode_grpc_frame(data: &[u8]) -> Bytes {
-    let hunk = Hunk {
-        data: data.to_vec(),
-    };
-    let msg = hunk.encode_to_vec();
-    let mut frame = Vec::with_capacity(5 + msg.len());
-    frame.push(0x00); // not compressed
-    frame.extend_from_slice(&(msg.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&msg);
+///
+/// `out` is cleared first, then filled; callers reuse one buffer across writes
+/// so the relay allocates nothing per frame.
+pub fn encode_grpc_frame_to(out: &mut Vec<u8>, data: &[u8]) {
+    let hunk_len = 1 + varint_len(data.len()) + data.len();
+    out.clear();
+    out.reserve(5 + hunk_len);
+    out.push(0x00); // not compressed
+    out.extend_from_slice(&(hunk_len as u32).to_be_bytes());
+    append_hunk(out, data);
+}
+
+/// Encode `data` as a single gRPC DATA frame into a fresh buffer.
+pub fn encode_grpc_frame(data: &[u8]) -> Bytes {
+    let mut frame = Vec::with_capacity(5 + data.len() + 8);
+    encode_grpc_frame_to(&mut frame, data);
     Bytes::from(frame)
 }
 
@@ -64,6 +105,8 @@ pub struct GrpcStream {
     // ── write-side state ──
     /// Encoded gRPC frame pending drain to the h2 send stream.
     pending: Bytes,
+    /// Reused scratch buffer for encoding the next gRPC frame.
+    pending_buf: Vec<u8>,
     /// Original `buf.len()` from the write that produced `pending`.
     pending_data_len: usize,
 }
@@ -167,6 +210,7 @@ pub async fn connect(
         hdr_buf: Vec::new(),
         data_remaining: 0,
         pending: Bytes::new(),
+        pending_buf: Vec::new(),
         pending_data_len: 0,
     })
 }
@@ -183,7 +227,8 @@ impl AsyncWrite for GrpcStream {
 
         // Encode the caller's buffer into a gRPC frame on the first call.
         if me.pending.is_empty() {
-            me.pending = encode_grpc_frame(buf);
+            encode_grpc_frame_to(&mut me.pending_buf, buf);
+            me.pending = Bytes::from(std::mem::take(&mut me.pending_buf));
             me.pending_data_len = buf.len();
         }
 
@@ -311,6 +356,35 @@ mod tests {
         // Decode the Hunk and verify the payload survives the round-trip.
         let hunk = Hunk::decode(&frame[5..]).unwrap();
         assert_eq!(hunk.data, data);
+    }
+
+    /// The hand-encoded `Hunk` must be byte-identical to prost's encoding for
+    /// non-empty payloads of varying sizes (1 byte, 127, 128, 16 KiB), so
+    /// servers using a prost/proto implementation decode our frames without
+    /// ambiguity. (An *empty* payload is a proto3 default and prost omits it;
+    /// both encodings decode to `data = ""`, asserted below.)
+    #[test]
+    fn test_grpc_hand_encoded_matches_prost() {
+        for size in [1usize, 127, 128, 16 * 1024] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut out = Vec::new();
+            append_hunk(&mut out, &data);
+            let prost_bytes = Hunk { data: data.clone() }.encode_to_vec();
+            assert_eq!(out, prost_bytes, "hunk mismatch at size {size}");
+
+            let frame = encode_grpc_frame(&data);
+            assert_eq!(
+                &frame[5..],
+                &prost_bytes,
+                "frame hunk mismatch at size {size}"
+            );
+        }
+
+        // Empty payload: our explicit `[0x0A, 0x00]` differs byte-wise from
+        // prost's omission of the default field, but must decode identically.
+        let frame = encode_grpc_frame(b"");
+        let hunk = Hunk::decode(&frame[5..]).unwrap();
+        assert!(hunk.data.is_empty());
     }
 
     #[test]

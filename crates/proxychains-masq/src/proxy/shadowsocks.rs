@@ -4,9 +4,12 @@ use std::{
     task::{ready, Context as TaskContext, Poll},
 };
 
-use aes::cipher::{BlockEncrypt, KeyInit as AesKeyInit};
+use aes::cipher::{
+    generic_array::{typenum::U16, GenericArray},
+    BlockEncrypt, KeyInit as AesKeyInit,
+};
 use aes::{Aes128, Aes256};
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::AeadInPlace;
 use anyhow::{anyhow, Context, Result};
 use bytes::BytesMut;
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -42,7 +45,9 @@ impl Cipher {
     /// Returns `None` if the name is not recognised.
     pub fn from_name(name: &str) -> Option<Self> {
         match name.to_lowercase().as_str() {
-            "chacha20-ietf-poly1305" | "chacha20poly1305" => Some(Cipher::Chacha20Poly1305),
+            "chacha20-ietf-poly1305" | "chacha20poly1305" | "chacha20-poly1305" => {
+                Some(Cipher::Chacha20Poly1305)
+            }
             "aes-128-gcm" | "aes128gcm" => Some(Cipher::Aes128Gcm),
             "aes-256-gcm" | "aes256gcm" => Some(Cipher::Aes256Gcm),
             "aes-128-cfb" | "aes128cfb" | "aes-128-cfb128" => Some(Cipher::Aes128Cfb),
@@ -87,7 +92,7 @@ impl Cipher {
 ///
 /// Each call to [`CfbState::apply`] XORs the given data in-place using the
 /// AES-CFB-128 keystream and advances the feedback register.
-enum CfbState {
+pub enum CfbState {
     Aes128 {
         cipher: Box<Aes128>,
         feedback: [u8; 16],
@@ -99,7 +104,8 @@ enum CfbState {
 }
 
 impl CfbState {
-    fn new_128(key: &[u8], iv: &[u8; 16]) -> Self {
+    /// Create an AES-128-CFB state (16-byte key + 16-byte IV).
+    pub fn new_128(key: &[u8], iv: &[u8; 16]) -> Self {
         use aes::cipher::generic_array::GenericArray;
         let cipher = Box::new(Aes128::new(GenericArray::from_slice(key)));
         CfbState::Aes128 {
@@ -108,7 +114,8 @@ impl CfbState {
         }
     }
 
-    fn new_256(key: &[u8], iv: &[u8; 16]) -> Self {
+    /// Create an AES-256-CFB state (32-byte key + 16-byte IV).
+    pub fn new_256(key: &[u8], iv: &[u8; 16]) -> Self {
         use aes::cipher::generic_array::GenericArray;
         let cipher = Box::new(Aes256::new(GenericArray::from_slice(key)));
         CfbState::Aes256 {
@@ -127,14 +134,16 @@ impl CfbState {
     ///
     /// Returns a copy of the *input* `data` before XOR (used by the decryption
     /// path to advance the feedback register to the ciphertext).
-    fn apply_encrypt(&mut self, data: &mut [u8]) {
+    pub fn apply_encrypt(&mut self, data: &mut [u8]) {
         match self {
             CfbState::Aes128 { cipher, feedback } => cfb_apply(cipher.as_ref(), feedback, data),
             CfbState::Aes256 { cipher, feedback } => cfb_apply(cipher.as_ref(), feedback, data),
         }
     }
 
-    fn apply_decrypt(&mut self, data: &mut [u8]) {
+    /// XOR `data` in-place with the AES-CFB-128 keystream, advancing the
+    /// feedback register to the *original* ciphertext (decryption direction).
+    pub fn apply_decrypt(&mut self, data: &mut [u8]) {
         match self {
             CfbState::Aes128 { cipher, feedback } => cfb_decrypt(cipher.as_ref(), feedback, data),
             CfbState::Aes256 { cipher, feedback } => cfb_decrypt(cipher.as_ref(), feedback, data),
@@ -289,10 +298,10 @@ impl AsyncRead for SsCfbStream {
             // Decrypt all available raw bytes (only when dec is Ready).
             if !this.read_buf.is_empty() {
                 if let DecState::Ready(dec) = &mut this.dec {
-                    let mut chunk: Vec<u8> = this.read_buf.to_vec();
+                    this.plain.clear();
+                    this.plain.extend_from_slice(&this.read_buf);
                     this.read_buf.clear();
-                    dec.apply_decrypt(&mut chunk);
-                    this.plain = chunk;
+                    dec.apply_decrypt(&mut this.plain);
                     this.plain_off = 0;
                     continue;
                 }
@@ -341,10 +350,10 @@ impl AsyncWrite for SsCfbStream {
             return Poll::Ready(Ok(0));
         }
 
-        // Encrypt buf and queue.
-        let mut ct = buf.to_vec();
-        this.enc.apply_encrypt(&mut ct);
-        this.write_pending = ct;
+        // Encrypt buf into the reused pending buffer.
+        this.write_pending.clear();
+        this.write_pending.extend_from_slice(buf);
+        this.enc.apply_encrypt(&mut this.write_pending);
 
         while this.write_offset < this.write_pending.len() {
             match Pin::new(&mut this.inner).poll_write(cx, &this.write_pending[this.write_offset..])
@@ -399,6 +408,152 @@ fn nonce_from_u16(n: u16) -> [u8; 12] {
     b
 }
 
+/// A keyed AEAD cipher whose key schedule is computed once and reused across
+/// chunks.
+///
+/// The relay encrypts/decrypts one frame per `poll_write`/`poll_read` call;
+/// building the cipher fresh per chunk (as [`aead_encrypt`]/[`aead_decrypt`]
+/// do) re-runs the key expansion and allocates a fresh output buffer every
+/// time.  Holding a [`AeadCipher`] per direction moves both costs out of the
+/// data path: `encrypt_to`/`decrypt_to` write into caller-provided buffers.
+#[derive(Clone)]
+pub enum AeadCipher {
+    Chacha20Poly1305(Box<chacha20poly1305::ChaCha20Poly1305>),
+    Aes128Gcm(Box<aes_gcm::Aes128Gcm>),
+    Aes256Gcm(Box<aes_gcm::Aes256Gcm>),
+}
+
+impl AeadCipher {
+    /// Build the key schedule for `cipher` from `key` (length must match
+    /// [`Cipher::key_len`]).
+    pub fn new(cipher: Cipher, key: &[u8]) -> Result<Self, String> {
+        match cipher {
+            Cipher::Chacha20Poly1305 => Ok(Self::Chacha20Poly1305(Box::new(
+                ChaCha20Poly1305::new_from_slice(key)
+                    .map_err(|e| format!("ChaCha20Poly1305 key error: {e}"))?,
+            ))),
+            Cipher::Aes128Gcm => Ok(Self::Aes128Gcm(Box::new(
+                aes_gcm::Aes128Gcm::new_from_slice(key)
+                    .map_err(|e| format!("AesGcm key error: {e}"))?,
+            ))),
+            Cipher::Aes256Gcm => Ok(Self::Aes256Gcm(Box::new(
+                aes_gcm::Aes256Gcm::new_from_slice(key)
+                    .map_err(|e| format!("AesGcm key error: {e}"))?,
+            ))),
+            Cipher::Aes128Cfb | Cipher::Aes256Cfb => {
+                Err("stream cipher has no AEAD key schedule".to_string())
+            }
+        }
+    }
+
+    /// AEAD-encrypt `plaintext` into a fresh buffer (ciphertext + tag).
+    pub fn encrypt(&self, nonce: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(plaintext.len() + SS_AEAD_TAG_LEN);
+        self.encrypt_to(nonce, plaintext, &mut out)?;
+        Ok(out)
+    }
+
+    /// AEAD-decrypt `ciphertext` (with trailing tag) into a fresh buffer.
+    pub fn decrypt(&self, nonce: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+        if ciphertext.len() < SS_AEAD_TAG_LEN {
+            return Err("ciphertext shorter than auth tag".to_string());
+        }
+        let (ct, tag) = ciphertext.split_at(ciphertext.len() - SS_AEAD_TAG_LEN);
+        let mut out = Vec::with_capacity(ct.len());
+        self.decrypt_to(nonce, ct, tag, &mut out)?;
+        Ok(out)
+    }
+
+    /// AEAD-encrypt `plaintext`, appending ciphertext + tag to `out`.
+    ///
+    /// `out` is only appended to (never cleared), so a caller can build a
+    /// frame by concatenating several encrypted sections into one buffer.
+    /// Only the newly appended bytes are encrypted; earlier contents are
+    /// left untouched.
+    pub fn encrypt_to(
+        &self,
+        nonce: &[u8],
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let start = out.len();
+        out.reserve(plaintext.len() + SS_AEAD_TAG_LEN);
+        out.extend_from_slice(plaintext);
+        let tag = match self {
+            Self::Chacha20Poly1305(c) => c
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), b"", &mut out[start..])
+                .map_err(|e| format!("encryption error: {e}"))?,
+            Self::Aes128Gcm(c) => c
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), b"", &mut out[start..])
+                .map_err(|e| format!("encryption error: {e}"))?,
+            Self::Aes256Gcm(c) => c
+                .encrypt_in_place_detached(Nonce::from_slice(nonce), b"", &mut out[start..])
+                .map_err(|e| format!("encryption error: {e}"))?,
+        };
+        out.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    /// AEAD-decrypt `ciphertext` verified against `tag`, writing plaintext to
+    /// `out` (replacing its contents).
+    pub fn decrypt_to(
+        &self,
+        nonce: &[u8],
+        ciphertext: &[u8],
+        tag: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let tag: &GenericArray<u8, U16> = GenericArray::from_slice(tag);
+        out.clear();
+        out.extend_from_slice(ciphertext);
+        match self {
+            Self::Chacha20Poly1305(c) => c
+                .decrypt_in_place_detached(Nonce::from_slice(nonce), b"", out, tag)
+                .map_err(|e| format!("decryption error: {e}"))?,
+            Self::Aes128Gcm(c) => c
+                .decrypt_in_place_detached(Nonce::from_slice(nonce), b"", out, tag)
+                .map_err(|e| format!("decryption error: {e}"))?,
+            Self::Aes256Gcm(c) => c
+                .decrypt_in_place_detached(Nonce::from_slice(nonce), b"", out, tag)
+                .map_err(|e| format!("decryption error: {e}"))?,
+        }
+        Ok(())
+    }
+
+    /// Encrypt one Shadowsocks AEAD data chunk into `out`, appending the wire
+    /// frame: `[2-byte BE length][ciphertext + tag]`.  The length covers the
+    /// ciphertext *including* the auth tag, matching [`create_aead_chunk`].
+    pub fn encrypt_chunk_to(
+        &self,
+        nonce: u16,
+        data: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        out.reserve(2 + data.len() + SS_AEAD_TAG_LEN);
+        out.extend_from_slice(&((data.len() + SS_AEAD_TAG_LEN) as u16).to_be_bytes());
+        self.encrypt_to(&nonce_from_u16(nonce), data, out)
+    }
+
+    /// Decrypt one Shadowsocks AEAD data chunk from `chunk` (as produced by
+    /// [`Self::encrypt_chunk_to`]), writing plaintext to `out`.
+    pub fn decrypt_chunk_to(
+        &self,
+        nonce: u16,
+        chunk: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if chunk.len() < 2 {
+            return Err("chunk too short".to_string());
+        }
+        let len = u16::from_be_bytes([chunk[0], chunk[1]]) as usize;
+        if chunk.len() < 2 + len {
+            return Err("incomplete chunk".to_string());
+        }
+        let (ct, tag) = chunk[2..2 + len].split_at(len - SS_AEAD_TAG_LEN);
+        self.decrypt_to(&nonce_from_u16(nonce), ct, tag, out)
+    }
+}
+
 /// Async stream wrapper that transparently AEAD-chunks writes and decodes
 /// incoming AEAD chunks on reads, providing the data-phase encryption for
 /// Shadowsocks AEAD connections.
@@ -429,7 +584,7 @@ enum SsRxState {
         session_subkey: Vec<u8>,
     },
     Established {
-        rx_subkey: Vec<u8>,
+        rx_cipher: AeadCipher,
         rx_nonce: u16,
     },
 }
@@ -439,7 +594,8 @@ struct SsAeadStream {
     cipher: Cipher,
 
     // ── TX ────────────────────────────────────────────────────────────────
-    tx_subkey: Vec<u8>,
+    /// Keyed cipher (key schedule computed once) for the data phase.
+    tx_cipher: AeadCipher,
     /// Next nonce counter for length encryption (data nonce = tx_nonce + 1).
     tx_nonce: u16,
     tx_pending: Vec<u8>,
@@ -452,6 +608,8 @@ struct SsAeadStream {
     /// Decrypted plaintext ready to be served to callers.
     rx_plain: Vec<u8>,
     rx_plain_off: usize,
+    /// Scratch buffer for the 2-byte length frame, reused across chunks.
+    rx_len_scratch: Vec<u8>,
 }
 
 impl SsAeadStream {
@@ -465,7 +623,10 @@ impl SsAeadStream {
         SsAeadStream {
             inner,
             cipher,
-            tx_subkey: subkey.clone(),
+            // `subkey` is derived with the cipher's exact key length in
+            // `connect()`, so the key schedule cannot fail.
+            tx_cipher: AeadCipher::new(cipher, &subkey)
+                .expect("subkey length validated at connect"),
             tx_nonce: 2, // nonces 0 and 1 used by the header in connect()
             tx_pending: Vec::new(),
             tx_offset: 0,
@@ -477,6 +638,7 @@ impl SsAeadStream {
             rx_buf: BytesMut::new(),
             rx_plain: Vec::new(),
             rx_plain_off: 0,
+            rx_len_scratch: Vec::new(),
         }
     }
 }
@@ -524,8 +686,11 @@ impl AsyncRead for SsAeadStream {
                         )
                         .is_ok();
                         if saltless {
+                            let rx_subkey = std::mem::take(session_subkey);
+                            let rx_cipher = AeadCipher::new(this.cipher, &rx_subkey)
+                                .map_err(|e| io::Error::other(format!("ss-aead rx subkey: {e}")))?;
                             this.rx_state = SsRxState::Established {
-                                rx_subkey: std::mem::take(session_subkey),
+                                rx_cipher,
                                 rx_nonce: 0,
                             };
                             progressed = true;
@@ -533,8 +698,10 @@ impl AsyncRead for SsAeadStream {
                             // Salted server: consume the salt, derive the RX subkey.
                             let salt = this.rx_buf.split_to(*key_len).to_vec();
                             let rx_subkey = hkdf_derive(master_key, &salt, *key_len);
+                            let rx_cipher = AeadCipher::new(this.cipher, &rx_subkey)
+                                .map_err(|e| io::Error::other(format!("ss-aead rx subkey: {e}")))?;
                             this.rx_state = SsRxState::Established {
-                                rx_subkey,
+                                rx_cipher,
                                 rx_nonce: 0,
                             };
                             progressed = true;
@@ -542,27 +709,34 @@ impl AsyncRead for SsAeadStream {
                     }
                 }
                 SsRxState::Established {
-                    rx_subkey,
+                    rx_cipher,
                     rx_nonce,
                 } => {
                     if this.rx_buf.len() >= len_ct_size {
-                        let len_pt = aead_decrypt(
-                            this.cipher,
-                            rx_subkey,
-                            &nonce_from_u16(*rx_nonce),
-                            &this.rx_buf[..len_ct_size],
-                        )
-                        .map_err(|e| io::Error::other(format!("ss-aead rx len: {e}")))?;
-                        let data_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                        // Length frame: 2-byte ciphertext + 16-byte tag.
+                        let (len_ct, len_tag) = this.rx_buf[..len_ct_size].split_at(2);
+                        this.rx_len_scratch.clear();
+                        rx_cipher
+                            .decrypt_to(
+                                &nonce_from_u16(*rx_nonce),
+                                len_ct,
+                                len_tag,
+                                &mut this.rx_len_scratch,
+                            )
+                            .map_err(|e| io::Error::other(format!("ss-aead rx len: {e}")))?;
+                        let data_len =
+                            u16::from_be_bytes([this.rx_len_scratch[0], this.rx_len_scratch[1]])
+                                as usize;
                         let total = len_ct_size + data_len + SS_AEAD_TAG_LEN;
                         if this.rx_buf.len() >= total {
                             let data_nonce = nonce_from_u16(rx_nonce.wrapping_add(1));
                             let _ = this.rx_buf.split_to(len_ct_size);
                             let data_ct = this.rx_buf.split_to(data_len + SS_AEAD_TAG_LEN);
-                            let plain = aead_decrypt(this.cipher, rx_subkey, &data_nonce, &data_ct)
+                            let (ct, tag) = data_ct.split_at(data_len);
+                            rx_cipher
+                                .decrypt_to(&data_nonce, ct, tag, &mut this.rx_plain)
                                 .map_err(|e| io::Error::other(format!("ss-aead rx data: {e}")))?;
                             *rx_nonce = rx_nonce.wrapping_add(2);
-                            this.rx_plain = plain;
                             this.rx_plain_off = 0;
                             progressed = true;
                         }
@@ -625,15 +799,16 @@ impl AsyncWrite for SsAeadStream {
         this.tx_nonce = this.tx_nonce.wrapping_add(2);
 
         let len_bytes = (data_len as u16).to_be_bytes();
-        let len_ct = aead_encrypt(this.cipher, &this.tx_subkey, &len_nonce, &len_bytes)
+        // Build the whole frame directly in tx_pending: length ciphertext then
+        // data ciphertext, appended by encrypt_to.  One amortized allocation
+        // for the frame (the len chunk needs no scratch buffer of its own).
+        this.tx_pending.clear();
+        this.tx_cipher
+            .encrypt_to(&len_nonce, &len_bytes, &mut this.tx_pending)
             .map_err(|e| io::Error::other(format!("ss-aead tx len: {e}")))?;
-        let data_ct = aead_encrypt(this.cipher, &this.tx_subkey, &data_nonce, chunk)
+        this.tx_cipher
+            .encrypt_to(&data_nonce, chunk, &mut this.tx_pending)
             .map_err(|e| io::Error::other(format!("ss-aead tx data: {e}")))?;
-
-        let frame_len = len_ct.len() + data_ct.len();
-        this.tx_pending = Vec::with_capacity(frame_len);
-        this.tx_pending.extend_from_slice(&len_ct);
-        this.tx_pending.extend_from_slice(&data_ct);
 
         // Drain synchronously as far as possible; any remainder stays in tx_pending.
         while this.tx_offset < this.tx_pending.len() {
@@ -740,38 +915,7 @@ pub fn aead_encrypt(
     nonce: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    match cipher {
-        Cipher::Chacha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| format!("ChaCha20Poly1305 key error: {}", e))?;
-            let nonce = Nonce::from_slice(nonce);
-            let ciphertext = cipher
-                .encrypt(nonce, plaintext)
-                .map_err(|e| format!("encryption error: {}", e))?;
-            Ok(ciphertext)
-        }
-        Cipher::Aes128Gcm => {
-            let cipher = aes_gcm::Aes128Gcm::new_from_slice(key)
-                .map_err(|e| format!("AesGcm key error: {}", e))?;
-            let nonce = aes_gcm::Nonce::from_slice(nonce);
-            let ciphertext = cipher
-                .encrypt(nonce, plaintext)
-                .map_err(|e| format!("encryption error: {}", e))?;
-            Ok(ciphertext)
-        }
-        Cipher::Aes256Gcm => {
-            let cipher = aes_gcm::Aes256Gcm::new_from_slice(key)
-                .map_err(|e| format!("AesGcm key error: {}", e))?;
-            let nonce = aes_gcm::Nonce::from_slice(nonce);
-            let ciphertext = cipher
-                .encrypt(nonce, plaintext)
-                .map_err(|e| format!("encryption error: {}", e))?;
-            Ok(ciphertext)
-        }
-        Cipher::Aes128Cfb | Cipher::Aes256Cfb => {
-            unreachable!("aead_encrypt called with stream cipher")
-        }
-    }
+    AeadCipher::new(cipher, key)?.encrypt(nonce, plaintext)
 }
 
 /// Decrypt `ciphertext` with the given AEAD cipher, key, and nonce.
@@ -790,38 +934,7 @@ pub fn aead_decrypt(
     nonce: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    match cipher {
-        Cipher::Chacha20Poly1305 => {
-            let cipher = ChaCha20Poly1305::new_from_slice(key)
-                .map_err(|e| format!("ChaCha20Poly1305 key error: {}", e))?;
-            let nonce = Nonce::from_slice(nonce);
-            let plaintext = cipher
-                .decrypt(nonce, ciphertext)
-                .map_err(|e| format!("decryption error: {}", e))?;
-            Ok(plaintext)
-        }
-        Cipher::Aes128Gcm => {
-            let cipher = aes_gcm::Aes128Gcm::new_from_slice(key)
-                .map_err(|e| format!("AesGcm key error: {}", e))?;
-            let nonce = aes_gcm::Nonce::from_slice(nonce);
-            let plaintext = cipher
-                .decrypt(nonce, ciphertext)
-                .map_err(|e| format!("decryption error: {}", e))?;
-            Ok(plaintext)
-        }
-        Cipher::Aes256Gcm => {
-            let cipher = aes_gcm::Aes256Gcm::new_from_slice(key)
-                .map_err(|e| format!("AesGcm key error: {}", e))?;
-            let nonce = aes_gcm::Nonce::from_slice(nonce);
-            let plaintext = cipher
-                .decrypt(nonce, ciphertext)
-                .map_err(|e| format!("decryption error: {}", e))?;
-            Ok(plaintext)
-        }
-        Cipher::Aes128Cfb | Cipher::Aes256Cfb => {
-            unreachable!("aead_decrypt called with stream cipher")
-        }
-    }
+    AeadCipher::new(cipher, key)?.decrypt(nonce, ciphertext)
 }
 
 /// Encode a proxy target address into the Shadowsocks ATYP wire format.
@@ -886,15 +999,8 @@ pub fn create_aead_chunk(
     nonce: u16,
     data: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let nonce_bytes = nonce_from_u16(nonce);
-
-    let ciphertext = aead_encrypt(cipher, subkey, &nonce_bytes, data)?;
-
-    // 2 bytes (BE length) + ciphertext + 16-byte auth tag (already in ciphertext).
-    let mut chunk = Vec::with_capacity(2 + ciphertext.len());
-    chunk.extend_from_slice(&(ciphertext.len() as u16).to_be_bytes());
-    chunk.extend_from_slice(&ciphertext);
-
+    let mut chunk = Vec::with_capacity(2 + data.len() + SS_AEAD_TAG_LEN);
+    AeadCipher::new(cipher, subkey)?.encrypt_chunk_to(nonce, data, &mut chunk)?;
     Ok(chunk)
 }
 
@@ -918,17 +1024,9 @@ pub fn decrypt_aead_chunk(
     nonce: u16,
     chunk: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if chunk.len() < 2 {
-        return Err("chunk too short".to_string());
-    }
-
-    let len = u16::from_be_bytes([chunk[0], chunk[1]]) as usize;
-    if chunk.len() < 2 + len {
-        return Err("incomplete chunk".to_string());
-    }
-
-    let ciphertext = &chunk[2..2 + len];
-    aead_decrypt(cipher, subkey, &nonce_from_u16(nonce), ciphertext)
+    let mut out = Vec::new();
+    AeadCipher::new(cipher, subkey)?.decrypt_chunk_to(nonce, chunk, &mut out)?;
+    Ok(out)
 }
 
 /// Establish a Shadowsocks AEAD proxy tunnel over an existing stream.
@@ -1124,6 +1222,75 @@ mod tests {
     fn test_decrypt_chunk_too_short_errors() {
         let key = [0u8; 32];
         let result = decrypt_aead_chunk(Cipher::Chacha20Poly1305, &key, 0, &[]);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_cached_chunk_roundtrip_matches_fresh() {
+        // The cached API must produce byte-identical wire frames to the
+        // fresh-schedule helpers so old servers/clients interoperate.
+        let key = [0u8; 32];
+        let data = b"cached chunk payload";
+        let fresh = create_aead_chunk(Cipher::Chacha20Poly1305, &key, 3, data).unwrap();
+        let cipher = AeadCipher::new(Cipher::Chacha20Poly1305, &key).unwrap();
+        let mut buf = Vec::new();
+        cipher.encrypt_chunk_to(3, data, &mut buf).unwrap();
+        assert_eq!(buf, fresh);
+        let mut plain = Vec::new();
+        cipher.decrypt_chunk_to(3, &buf, &mut plain).unwrap();
+        assert_eq!(plain, data);
+    }
+
+    #[test]
+    fn test_cached_encrypt_to_appends_concatenated_frame() {
+        // poll_write builds one frame with two sequential encrypt_to calls
+        // (length section then data section) into a single buffer.  Each
+        // section must encrypt only its own bytes: the length ciphertext
+        // must not be re-encrypted by the data section.
+        let key = [0u8; 32];
+        let cipher = AeadCipher::new(Cipher::Chacha20Poly1305, &key).unwrap();
+        let payload = b"two-section frame payload";
+
+        let mut frame = Vec::new();
+        cipher
+            .encrypt_to(
+                &nonce_from_u16(0),
+                &(payload.len() as u16).to_be_bytes(),
+                &mut frame,
+            )
+            .unwrap();
+        cipher
+            .encrypt_to(&nonce_from_u16(1), payload, &mut frame)
+            .unwrap();
+
+        // Length section: 2-byte ciphertext + 16-byte tag.
+        let (len_ct, len_tag) = frame[..SS_AEAD_TAG_LEN + 2].split_at(2);
+        let mut len_plain = Vec::new();
+        cipher
+            .decrypt_to(&nonce_from_u16(0), len_ct, len_tag, &mut len_plain)
+            .unwrap();
+        let data_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+        assert_eq!(data_len, payload.len());
+
+        // Data section: data_len ciphertext + 16-byte tag.
+        let data_end = SS_AEAD_TAG_LEN + 2 + data_len + SS_AEAD_TAG_LEN;
+        assert_eq!(frame.len(), data_end);
+        let (data_ct, data_tag) = frame[SS_AEAD_TAG_LEN + 2..data_end].split_at(data_len);
+        let mut data_plain = Vec::new();
+        cipher
+            .decrypt_to(&nonce_from_u16(1), data_ct, data_tag, &mut data_plain)
+            .unwrap();
+        assert_eq!(data_plain, payload);
+    }
+
+    #[test]
+    fn test_cached_cipher_wrong_nonce_fails() {
+        let key = [0u8; 32];
+        let cipher = AeadCipher::new(Cipher::Chacha20Poly1305, &key).unwrap();
+        let mut buf = Vec::new();
+        cipher.encrypt_chunk_to(0, b"payload", &mut buf).unwrap();
+        let mut plain = Vec::new();
+        let result = cipher.decrypt_chunk_to(1, &buf, &mut plain);
         assert!(result.is_err());
     }
 

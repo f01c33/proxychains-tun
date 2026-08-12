@@ -115,7 +115,8 @@ impl AsyncWrite for QuicStream {
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Compute the TUIC v5 auth token: `HMAC-SHA256(key=password, data=uuid_bytes)`.
-fn compute_token(uuid_bytes: &[u8; 16], password: &str) -> [u8; 32] {
+/// Compute the tuic auth token: HMAC-SHA256(password, uuid_bytes).
+pub fn compute_token(uuid_bytes: &[u8; 16], password: &str) -> [u8; 32] {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(password.as_bytes()).expect("HMAC accepts any key length");
     mac.update(uuid_bytes);
@@ -123,7 +124,8 @@ fn compute_token(uuid_bytes: &[u8; 16], password: &str) -> [u8; 32] {
 }
 
 /// Parse a UUID string (with or without dashes) into 16 raw bytes.
-fn parse_uuid(uuid_str: &str) -> Result<[u8; 16]> {
+/// Parse a canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` UUID string.
+pub fn parse_uuid(uuid_str: &str) -> Result<[u8; 16]> {
     let no_dashes: String = uuid_str.chars().filter(|c| *c != '-').collect();
     if no_dashes.len() != 32 {
         bail!("invalid UUID length: {}", uuid_str);
@@ -291,13 +293,19 @@ async fn connect_with_endpoint(
         .ok_or_else(|| anyhow::anyhow!("tuic: missing password"))?;
 
     let uuid_bytes = parse_uuid(uuid_str)?;
-    let token = compute_token(&uuid_bytes, password);
 
     let conn = endpoint
         .connect(server_addr, sni)
         .context("QUIC connect")?
         .await
         .context("QUIC handshake")?;
+
+    // TUIC v5 auth token: RFC 5705 TLS exporter keyed by the UUID label with
+    // the password as context (session-bound, per the current sing-box / tuic
+    // spec).  The legacy HMAC-SHA256 token is rejected by modern servers.
+    let mut token = [0u8; 32];
+    conn.export_keying_material(&mut token, &uuid_bytes, password.as_bytes())
+        .map_err(|e| anyhow::anyhow!("tuic: export keying material: {e:?}"))?;
 
     // Send Authenticate packet on a unidirectional stream.
     // Format: [version=0x05][cmd=0x00][uuid (16)][token (32)]
@@ -317,10 +325,12 @@ async fn connect_with_endpoint(
     let (mut send, recv) = conn.open_bi().await.context("open data bi-stream")?;
 
     // Build the Connect packet.
-    // Format: [version=0x05][cmd=0x08][addr_type][addr][port (BE u16)]
+    // Format: [version=0x05][cmd=0x01][addr_type][addr][port (BE u16)]
+    // Address types per the current spec (sing-quic): 0x00=FQDN, 0x01=IPv4,
+    // 0x02=IPv6.
     let mut connect_packet = Vec::with_capacity(32);
     connect_packet.push(0x05u8); // TUIC version
-    connect_packet.push(0x08u8); // Connect command
+    connect_packet.push(0x01u8); // Connect command
     match target {
         Target::Ip(IpAddr::V4(ip), port) => {
             connect_packet.push(0x01); // IPv4
@@ -337,7 +347,7 @@ async fn connect_with_endpoint(
             if host_bytes.len() > 255 {
                 bail!("tuic: hostname too long: {} bytes", host_bytes.len());
             }
-            connect_packet.push(0x03); // Domain
+            connect_packet.push(0x00); // FQDN (domain)
             connect_packet.push(host_bytes.len() as u8);
             connect_packet.extend_from_slice(host_bytes);
             connect_packet.extend_from_slice(&port.to_be_bytes());

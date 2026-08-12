@@ -69,7 +69,7 @@ impl ServerCertVerifier for SkipCertVerify {
 /// Matches `apernet/hysteria` v1.0.5 `pkg/obfs/xplus.go` exactly: every
 /// datagram is `[16-byte salt][payload XOR keystream]` where the keystream is
 /// `SHA256(key || salt)` repeated cyclically over the payload.
-const XPLUS_SALT_LEN: usize = 16;
+pub const XPLUS_SALT_LEN: usize = 16;
 
 /// xplus keystream for a single datagram: `SHA256(key || salt)`.
 fn xplus_keystream(key: &[u8], salt: &[u8]) -> [u8; 32] {
@@ -90,26 +90,31 @@ fn xplus_xor_in_place(key: &[u8], salt: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Obfuscate one datagram with an explicit salt: `salt || payload XOR
-/// keystream`. The salt is public (it travels in the packet); the keystream
-/// derives from the shared `key`.
-fn xplus_obfuscate(key: &[u8], salt: &[u8], payload: &[u8]) -> Vec<u8> {
-    let keystream = xplus_keystream(key, salt);
-    let mut out = Vec::with_capacity(XPLUS_SALT_LEN + payload.len());
+/// Append one obfuscated datagram to `out`: `salt || payload XOR keystream`,
+/// with the XOR applied in place so the relay allocates nothing per datagram.
+///
+/// The salt is public (it travels in the packet); the keystream derives from
+/// the shared `key`.
+pub fn xplus_obfuscate_into(key: &[u8], salt: &[u8], payload: &[u8], out: &mut Vec<u8>) {
+    out.reserve(XPLUS_SALT_LEN + payload.len());
     out.extend_from_slice(salt);
-    out.extend(
-        payload
-            .iter()
-            .enumerate()
-            .map(|(i, &b)| b ^ keystream[i % keystream.len()]),
-    );
+    out.extend_from_slice(payload);
+    let start = out.len() - payload.len();
+    xplus_xor_in_place(key, salt, &mut out[start..]);
+}
+
+/// Obfuscate `payload` for the wire with an explicit salt: `salt || payload
+/// XOR keystream`, returned as a fresh buffer.
+pub fn xplus_obfuscate(key: &[u8], salt: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(XPLUS_SALT_LEN + payload.len());
+    xplus_obfuscate_into(key, salt, payload, &mut out);
     out
 }
 
 /// Deobfuscate a single datagram `[salt][payload XOR keystream]` in place:
 /// strips the salt, XORs, and returns the payload length, or `None` for a
 /// datagram of at most `XPLUS_SALT_LEN` bytes (invalid).
-fn xplus_deobfuscate_datagram(key: &[u8], buf: &mut [u8]) -> Option<usize> {
+pub fn xplus_deobfuscate_datagram(key: &[u8], buf: &mut [u8]) -> Option<usize> {
     if buf.len() <= XPLUS_SALT_LEN {
         return None;
     }
@@ -149,7 +154,7 @@ impl XplusUdpSocket {
     fn obfuscate_into(key: &[u8], payload: &[u8], out: &mut Vec<u8>) {
         let mut salt = [0u8; XPLUS_SALT_LEN];
         rand::thread_rng().fill_bytes(&mut salt);
-        out.extend_from_slice(&xplus_obfuscate(key, &salt, payload));
+        xplus_obfuscate_into(key, &salt, payload, out);
     }
 }
 

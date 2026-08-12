@@ -66,3 +66,23 @@ harness = false
 [[bench]]
 name = "shadowsocks"
 harness = false
+
+[[bench]]
+name = "vmess"
+harness = false
+
+[[bench]]
+name = "vless"
+harness = false
+
+[[bench]]
+name = "hysteria"
+harness = false
+
+[[bench]]
+name = "quic_protocols"
+harness = false
+
+[[bench]]
+name = "wireguard"
+harness = false

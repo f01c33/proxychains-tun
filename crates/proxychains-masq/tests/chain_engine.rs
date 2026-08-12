@@ -444,7 +444,12 @@ fn hy2_proxy(port: u16, password: &str) -> ProxyEntry {
         port,
         username: Some(password.into()),
         password: None,
-        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+        extra: indexmap::indexmap! {
+            "skip-verify".into() => "true".into(),
+            // Inner-hop QUIC rides the preceding hop's relayed stream (the
+            // stream-framing bridge); the framed test servers accept it.
+            "framing".into() => "stream".into(),
+        },
     }
 }
 
@@ -455,7 +460,10 @@ fn hy1_proxy(port: u16, auth: &str) -> ProxyEntry {
         port,
         username: Some(auth.into()),
         password: None,
-        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+        extra: indexmap::indexmap! {
+            "skip-verify".into() => "true".into(),
+            "framing".into() => "stream".into(),
+        },
     }
 }
 
@@ -466,7 +474,10 @@ fn tuic_proxy(port: u16, uuid: &str, password: &str) -> ProxyEntry {
         port,
         username: Some(uuid.into()),
         password: Some(password.into()),
-        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+        extra: indexmap::indexmap! {
+            "skip-verify".into() => "true".into(),
+            "framing".into() => "stream".into(),
+        },
     }
 }
 
@@ -643,4 +654,42 @@ async fn test_inner_wireguard_hop_rejected() {
         msg.contains("first hop"),
         "expected first-hop-only error, got: {msg}"
     );
+}
+
+// ─── QUIC/self-routed hops can only be FIRST ─────────────────────────────────
+
+// T-25: A strict chain that places a QUIC proxy (hysteria2) after a TCP hop
+// must fail LOUDLY before any connection is attempted — not die mid-handshake.
+#[tokio::test]
+async fn test_strict_chain_quic_not_first_fails_loudly() {
+    let hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_tcp) = make_proxy(hits.clone()).await;
+    let proxy_quic = ProxyEntry {
+        proxy_type: ProxyType::Hysteria2,
+        addr: "127.0.0.1".to_owned(),
+        port: 24401, // UDP-only listener — a TCP connect would fail anyway
+        username: Some("hy2-pass-1".to_owned()),
+        password: None,
+        extra: IndexMap::new(),
+    };
+
+    let engine = ChainEngine::new(ChainConfig {
+        proxies: vec![proxy_tcp, proxy_quic],
+        chain_type: ChainType::Strict,
+        ..Default::default()
+    });
+    let result = engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), 1))
+        .await;
+    let err = match result {
+        Ok(_) => panic!("strict chain with QUIC not first must fail"),
+        Err(e) => e,
+    };
+    let err_str = format!("{err:#}");
+    assert!(
+        err_str.contains("can only be the first hop"),
+        "expected a loud config error, got: {err_str}"
+    );
+    // No connection was attempted at all: the first (TCP) hop was never hit.
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "no hop may be contacted");
 }

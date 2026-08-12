@@ -64,13 +64,27 @@ struct Args {
     #[arg(short = 'k', long = "tls-skip-verify")]
     tls_skip_verify: bool,
 
+    /// Print a fully-commented example config (chain modes, self-healing,
+    /// QUIC-first rule, ProxyList format) to stdout and exit.
+    #[arg(long = "gen-config")]
+    gen_config: bool,
+
     /// Command and arguments to run inside the isolated network namespace.
-    #[arg(trailing_var_arg = true, required = true)]
+    #[arg(trailing_var_arg = true, required_unless_present = "gen_config")]
     cmd: Vec<String>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+
+    if args.gen_config {
+        // The example config is the single source of truth: it documents the
+        // chain modes, per-mode self-healing behaviour, the QUIC-first rule,
+        // and the ProxyList format.  `include_str!` keeps this copy in sync
+        // with proxychains.example.conf at build time.
+        print!("{}", include_str!("../proxychains.example.conf"));
+        return Ok(());
+    }
 
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

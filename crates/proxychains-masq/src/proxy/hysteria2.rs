@@ -148,7 +148,8 @@ fn encode_literal_header(name: &[u8], value: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode_h3_varint(n: u64) -> Vec<u8> {
+/// Encode `n` as an HTTP/3 variable-length integer (RFC 9000 §16).
+pub fn encode_h3_varint(n: u64) -> Vec<u8> {
     match n {
         0..=63 => vec![n as u8],
         64..=16383 => {
@@ -169,7 +170,8 @@ fn encode_h3_varint(n: u64) -> Vec<u8> {
 /// Build the HTTP/3 HEADERS frame for the authentication request
 /// (`POST /auth`, `Host: hysteria`) — the mandatory first exchange with a
 /// Hysteria2 server (PROTOCOL.md §Authentication).
-fn build_auth_frame(auth: &str) -> Bytes {
+/// Build the client AUTH frame (`0x0008` + varint auth length + auth bytes).
+pub fn build_auth_frame(auth: &str) -> Bytes {
     // QPACK field section: [RIC=0x00][delta_base=0x00][field lines...]
     let mut qpack = vec![0x00, 0x00];
     // Indexed static field lines (RFC 9204 Appendix A):
@@ -189,7 +191,8 @@ fn build_auth_frame(auth: &str) -> Bytes {
 
 /// Build the Hysteria2 TCPRequest message (PROTOCOL.md §Proxy Requests/TCP):
 /// `[varint 0x401][varint addr_len][addr string][varint pad_len][pad]`.
-fn build_tcp_request_frame(authority: &str) -> Bytes {
+/// Build the TCP open-request frame (`0x0401` + varint authority + padding).
+pub fn build_tcp_request_frame(authority: &str) -> Bytes {
     let mut f = encode_h3_varint(0x401);
     f.extend(encode_h3_varint(authority.len() as u64));
     f.extend_from_slice(authority.as_bytes());

@@ -4,9 +4,10 @@ use std::{
     task::{ready, Context, Poll},
 };
 
+use aes::cipher::generic_array::{typenum::U16, GenericArray};
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
-use aes_gcm::{aead::Aead, Aes128Gcm, Nonce as GcmNonce};
+use aes_gcm::{aead::AeadInPlace, Aes128Gcm, Nonce as GcmNonce};
 use anyhow::{anyhow, Context as _, Result};
 use bytes::{Bytes, BytesMut};
 use rand::Rng;
@@ -25,11 +26,11 @@ const MAX_CHUNK: usize = 8192;
 ///
 /// Each call to [`LengthMasker::mask`] consumes 2 bytes from the SHAKE-128 XOF
 /// stream seeded with the data IV and returns the 2-byte mask as a `u16`.
-struct LengthMasker(Box<dyn XofReader + Send>);
+pub struct LengthMasker(Box<dyn XofReader + Send>);
 
 impl LengthMasker {
     /// Create a new masker seeded with `seed` (the data IV or its SHA-256 digest).
-    fn new(seed: &[u8]) -> Self {
+    pub fn new(seed: &[u8]) -> Self {
         use sha3::digest::Update;
         let mut shake = sha3::Shake128::default();
         Update::update(&mut shake, seed);
@@ -37,7 +38,7 @@ impl LengthMasker {
     }
 
     /// Return the next 2-byte mask from the XOF stream.
-    fn mask(&mut self) -> u16 {
+    pub fn mask(&mut self) -> u16 {
         let mut b = [0u8; 2];
         self.0.read(&mut b);
         u16::from_be_bytes(b)
@@ -46,8 +47,12 @@ impl LengthMasker {
 
 // ─── VMess data stream (AES-128-GCM chunked) ─────────────────────────────────
 
-/// Read-side state machine for incoming VMess AEAD data chunks.
+/// Read-side state machine for incoming VMess AEAD data.
 enum RdState {
+    /// Waiting for the 18-byte AEAD response-header length (2 + 16 GCM tag).
+    RespHeaderLen,
+    /// Waiting for `n + 16` response-header payload bytes.
+    RespHeaderPayload(usize),
     /// Waiting for 2 length bytes to accumulate in `raw_buf`.
     Len,
     /// Waiting for `needed` ciphertext bytes (`plaintext_len + 16` GCM tag).
@@ -65,7 +70,10 @@ pub struct VmessDataStream {
     inner: BoxStream,
 
     // ── Uplink (write path) ────────────────────────────────────────────────
-    up_key: [u8; 16],
+    /// Keyed AES-128-GCM cipher (key schedule computed once).
+    up_cipher: Aes128Gcm,
+    /// Nonce base = `data_iv[2..12]`; the per-chunk nonce is
+    /// `[u16 BE counter][base]` (Xray `GenerateChunkNonce`).
     up_nonce_base: [u8; 10],
     up_count: u16,
     up_masker: LengthMasker,
@@ -74,7 +82,15 @@ pub struct VmessDataStream {
     up_offset: usize,
 
     // ── Downlink (read path) ───────────────────────────────────────────────
+    /// Response body key / IV (the raw `sha256`-derived values) — used to
+    /// decrypt the VMess AEAD response header that a real server sends before
+    /// the first data chunk.
     dn_key: [u8; 16],
+    dn_iv: [u8; 16],
+    /// Keyed AES-128-GCM cipher (key schedule computed once).
+    dn_cipher: Aes128Gcm,
+    /// Nonce base = `sha256(data_iv)[2..12]`; per-chunk nonce is
+    /// `[u16 BE counter][base]`.
     dn_nonce_base: [u8; 10],
     dn_count: u16,
     dn_masker: LengthMasker,
@@ -91,71 +107,112 @@ impl VmessDataStream {
     ///
     /// * `inner` — the underlying transport (TCP, TLS, or WS) after the AEAD header
     /// * `data_key` / `data_iv` — 16-byte values from the VMess request header
-    fn new(inner: BoxStream, data_key: [u8; 16], data_iv: [u8; 16]) -> Self {
-        // Uplink: key = data_key, nonce base = data_iv[0..10], masker seeded with data_iv.
-        let up_key = data_key;
+    pub fn new(inner: BoxStream, data_key: [u8; 16], data_iv: [u8; 16]) -> Self {
+        // Uplink: key = data_key, nonce base = data_iv[2..12], masker seeded
+        // with data_iv.
+        let up_cipher =
+            Aes128Gcm::new_from_slice(&data_key).expect("VMess data key is always 16 bytes");
         let mut up_nonce_base = [0u8; 10];
-        up_nonce_base.copy_from_slice(&data_iv[..10]);
+        up_nonce_base.copy_from_slice(&data_iv[2..12]);
         let up_masker = LengthMasker::new(&data_iv);
 
-        // Downlink: key = sha256(data_key)[0..16], nonce base = sha256(data_iv)[0..10].
+        // Downlink: key = sha256(data_key)[0..16], nonce base =
+        // sha256(data_iv)[2..12].
         let dk_hash = sha256(&data_key);
         let div_hash = sha256(&data_iv);
         let mut dn_key = [0u8; 16];
         dn_key.copy_from_slice(&dk_hash[..16]);
+        let dn_cipher =
+            Aes128Gcm::new_from_slice(&dn_key).expect("VMess downlink key is always 16 bytes");
+        let mut dn_iv = [0u8; 16];
+        dn_iv.copy_from_slice(&div_hash[..16]);
         let mut dn_nonce_base = [0u8; 10];
-        dn_nonce_base.copy_from_slice(&div_hash[..10]);
+        dn_nonce_base.copy_from_slice(&div_hash[2..12]);
         let dn_masker = LengthMasker::new(&div_hash[..16]);
 
         VmessDataStream {
             inner,
-            up_key,
+            up_cipher,
             up_nonce_base,
             up_count: 0,
             up_masker,
             up_pending: Vec::new(),
             up_offset: 0,
             dn_key,
+            dn_iv,
+            dn_cipher,
             dn_nonce_base,
             dn_count: 0,
             dn_masker,
             raw_buf: BytesMut::new(),
             plain: Bytes::new(),
             plain_off: 0,
-            rd_state: RdState::Len,
+            rd_state: RdState::RespHeaderLen,
         }
     }
 
-    /// Build a 12-byte AES-GCM nonce: `base[0..10]` || `count` as 2-byte big-endian.
-    fn make_nonce(base: &[u8; 10], count: u16) -> [u8; 12] {
+    /// Build the 12-byte AES-GCM nonce for chunk `count`:
+    /// `[2-byte big-endian counter][nonce base]` — Xray `GenerateChunkNonce`
+    /// overwrites the first two bytes of the IV with the chunk counter.
+    fn make_nonce(count: u16, base: &[u8; 10]) -> [u8; 12] {
         let mut n = [0u8; 12];
-        n[..10].copy_from_slice(base);
-        n[10..].copy_from_slice(&count.to_be_bytes());
+        n[..2].copy_from_slice(&count.to_be_bytes());
+        n[2..].copy_from_slice(base);
         n
     }
 
-    fn encrypt_chunk(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
-        let nonce_bytes = Self::make_nonce(&self.up_nonce_base, self.up_count);
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-        let cipher = Aes128Gcm::new_from_slice(&self.up_key)
-            .map_err(|e| io::Error::other(format!("vmess aes key: {e}")))?;
-        let ct = cipher
-            .encrypt(nonce, plaintext)
-            .map_err(|e| io::Error::other(format!("vmess encrypt: {e}")))?;
-        self.up_count += 1;
-        Ok(ct)
+    /// Skip the VMess AEAD response-header handshake on the read path.
+    ///
+    /// A real server sends a response header before the first data chunk, so
+    /// [`VmessDataStream`] parses it by default (as the client side of a
+    /// connection).  A stream used as the *server* side of a loopback relay
+    /// reads plain request chunks instead and must opt out.
+    pub fn skip_response_header(&mut self) {
+        self.rd_state = RdState::Len;
     }
 
-    fn decrypt_chunk(&mut self, ciphertext: &[u8]) -> io::Result<Vec<u8>> {
-        let nonce_bytes = Self::make_nonce(&self.dn_nonce_base, self.dn_count);
-        let nonce = GcmNonce::from_slice(&nonce_bytes);
-        let cipher = Aes128Gcm::new_from_slice(&self.dn_key)
-            .map_err(|e| io::Error::other(format!("vmess aes key: {e}")))?;
-        let pt = cipher
-            .decrypt(nonce, ciphertext)
+    /// Encrypt one VMess data chunk, appending the wire frame to `out`:
+    /// `[2B masked length][ciphertext (plaintext_len + 16B GCM tag)]`.
+    ///
+    /// The masked length encodes `plaintext_len + 16` (the GCM tag is part of
+    /// the chunk size, per Xray's `AuthenticationWriter`), and the length mask
+    /// is the next 2 bytes of the SHAKE-128 stream seeded with the data IV.
+    /// The AES-GCM nonce is `[u16 BE counter][data_iv[2..12]]` (Xray
+    /// `GenerateChunkNonce`), advancing the counter per chunk.
+    ///
+    /// Uses the cached key schedule and only appends to `out`, so the relay
+    /// builds each frame with zero per-chunk allocations.
+    pub fn encrypt_chunk(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        let masked_len = ((plaintext.len() + 16) as u16) ^ self.up_masker.mask();
+        out.reserve(2 + plaintext.len() + 16);
+        out.extend_from_slice(&masked_len.to_be_bytes());
+        let nonce_bytes = Self::make_nonce(self.up_count, &self.up_nonce_base);
+        out.extend_from_slice(plaintext);
+        let tag = self
+            .up_cipher
+            .encrypt_in_place_detached(GcmNonce::from_slice(&nonce_bytes), b"", &mut out[2..])
+            .map_err(|e| io::Error::other(format!("vmess encrypt: {e}")))?;
+        out.extend_from_slice(&tag);
+        self.up_count = self.up_count.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Decrypt one VMess data chunk in place: `ciphertext` holds
+    /// `[ciphertext (len-16)][16B GCM tag]` on entry and `len - 16` plaintext
+    /// bytes on success (the tag bytes at the tail are left untouched).
+    pub fn decrypt_chunk(&mut self, ciphertext: &mut [u8]) -> io::Result<()> {
+        if ciphertext.len() < 16 {
+            return Err(io::Error::other("vmess: chunk shorter than GCM tag"));
+        }
+        let ct_len = ciphertext.len() - 16;
+        let nonce_bytes = Self::make_nonce(self.dn_count, &self.dn_nonce_base);
+        let (ct, tag) = ciphertext.split_at_mut(ct_len);
+        let tag_arr: &GenericArray<u8, U16> = GenericArray::from_slice(&tag[..16]);
+        self.dn_cipher
+            .decrypt_in_place_detached(GcmNonce::from_slice(&nonce_bytes), b"", ct, tag_arr)
             .map_err(|e| io::Error::other(format!("vmess decrypt: {e}")))?;
-        self.dn_count += 1;
-        Ok(pt)
+        self.dn_count = self.dn_count.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -178,21 +235,63 @@ impl AsyncRead for VmessDataStream {
 
             // Process raw_buf according to the current state.
             match this.rd_state {
+                RdState::RespHeaderLen => {
+                    // 18 bytes = 2-byte payload length + 16-byte GCM tag.
+                    if this.raw_buf.len() >= 18 {
+                        let len_ct = this.raw_buf.split_to(18);
+                        use aes_gcm::aead::Aead as _;
+                        let key = kdf(&this.dn_key, &[b"AEAD Resp Header Len Key"]);
+                        let iv = kdf(&this.dn_iv, &[b"AEAD Resp Header Len IV"]);
+                        let cipher = Aes128Gcm::new_from_slice(&key[..16]).expect("16-byte key");
+                        let pt = cipher
+                            .decrypt(GcmNonce::from_slice(&iv[..12]), len_ct.as_ref())
+                            .map_err(|_| io::Error::other("vmess: bad response header length"))?;
+                        let payload_len = u16::from_be_bytes([pt[0], pt[1]]) as usize;
+                        this.rd_state = RdState::RespHeaderPayload(payload_len);
+                        continue;
+                    }
+                }
+                RdState::RespHeaderPayload(n) => {
+                    if this.raw_buf.len() >= n + 16 {
+                        let payload_ct = this.raw_buf.split_to(n + 16);
+                        use aes_gcm::aead::Aead as _;
+                        let key = kdf(&this.dn_key, &[b"AEAD Resp Header Key"]);
+                        let iv = kdf(&this.dn_iv, &[b"AEAD Resp Header IV"]);
+                        let cipher = Aes128Gcm::new_from_slice(&key[..16]).expect("16-byte key");
+                        // Response payload carries the echoed response-auth +
+                        // command bytes; we only need to consume (authenticate)
+                        // it, so discard the plaintext.
+                        let _ = cipher
+                            .decrypt(GcmNonce::from_slice(&iv[..12]), payload_ct.as_ref())
+                            .map_err(|_| io::Error::other("vmess: bad response header"))?;
+                        this.rd_state = RdState::Len;
+                        continue;
+                    }
+                }
                 RdState::Len => {
                     if this.raw_buf.len() >= 2 {
                         let masked = u16::from_be_bytes([this.raw_buf[0], this.raw_buf[1]]);
                         let _ = this.raw_buf.split_to(2);
-                        let plain_len = masked ^ this.dn_masker.mask();
-                        this.rd_state = RdState::Data(plain_len as usize + 16);
+                        // The masked length encodes plaintext + 16 (GCM tag).
+                        let needed = (masked ^ this.dn_masker.mask()) as usize;
+                        if needed < 16 {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "vmess: chunk length shorter than GCM tag",
+                            )));
+                        }
+                        this.rd_state = RdState::Data(needed);
                         continue;
                     }
                 }
                 RdState::Data(needed) => {
                     if this.raw_buf.len() >= needed {
-                        let ct: Vec<u8> = this.raw_buf[..needed].to_vec();
-                        let _ = this.raw_buf.split_to(needed);
-                        let pt = this.decrypt_chunk(&ct)?;
-                        this.plain = Bytes::from(pt);
+                        // Split off ciphertext + tag and decrypt in place;
+                        // then drop the tag tail, keeping the plaintext prefix.
+                        let mut ct = this.raw_buf.split_to(needed);
+                        this.decrypt_chunk(&mut ct)?;
+                        let _ = ct.split_off(ct.len() - 16);
+                        this.plain = ct.freeze();
                         this.plain_off = 0;
                         this.rd_state = RdState::Len;
                         continue;
@@ -248,11 +347,9 @@ impl AsyncWrite for VmessDataStream {
 
         // Encode up to MAX_CHUNK bytes as one AES-128-GCM chunk.
         let chunk = &buf[..buf.len().min(MAX_CHUNK)];
-        let ct = this.encrypt_chunk(chunk)?;
-        let masked_len = (chunk.len() as u16) ^ this.up_masker.mask();
-        this.up_pending.reserve(2 + ct.len());
-        this.up_pending.extend_from_slice(&masked_len.to_be_bytes());
-        this.up_pending.extend_from_slice(&ct);
+        let mut pending = std::mem::take(&mut this.up_pending);
+        this.encrypt_chunk(chunk, &mut pending)?;
+        this.up_pending = pending;
 
         // Start draining the new frame (may not complete in one poll).
         while this.up_offset < this.up_pending.len() {
@@ -601,25 +698,59 @@ fn compute_cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
     key
 }
 
+/// Xray-core's VMess AEAD KDF (XTLS/Xray-core, proxy/vmess/aead/kdf.go).
+///
+/// This differs from the classic v2ray KDF.  Each path step builds a nested
+/// HMAC over the previous one, so with `G_0(x) = HMAC-SHA256("VMess AEAD KDF",
+/// x)` and `ipad_i`/`opad_i` being the path element zero-padded to the SHA-256
+/// block size then XORed with 0x36 / 0x5c:
+///
+/// ```text
+/// G_i(m) = G_{i-1}( opad_i || G_{i-1}( ipad_i || m ) )
+/// ```
+///
+/// and `KDF(key, path) = G_n(key)`.
+///
+/// Verified byte-for-byte against the real Xray-core package (see
+/// `test_auth_id_matches_xray_reference`, which asserts five authoritative
+/// vectors including the 1-, and 3-path header keys/IVs).
 fn kdf(key: &[u8], paths: &[&[u8]]) -> Vec<u8> {
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
 
-    let mut hmac_creator =
-        <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").expect("HMAC key init");
-    for path in paths {
-        let prev_result = hmac_creator.clone().finalize();
-        let mut inner_hmac =
-            <HmacSha256 as Mac>::new_from_slice(&prev_result.into_bytes()).expect("HMAC key init");
-        Mac::update(&mut inner_hmac, path);
-        hmac_creator = inner_hmac;
+    fn base_hmac(msg: &[u8]) -> [u8; 32] {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").expect("HMAC init");
+        Mac::update(&mut m, msg);
+        m.finalize().into_bytes().into()
     }
-    let final_result = hmac_creator.finalize();
-    let mut key_hmac =
-        <HmacSha256 as Mac>::new_from_slice(&final_result.into_bytes()).expect("HMAC key init");
-    Mac::update(&mut key_hmac, key);
-    key_hmac.finalize().into_bytes().to_vec()
+
+    fn pad_xor(v: &[u8], x: u8) -> [u8; 64] {
+        let mut pad = [x; 64];
+        for (i, b) in v.iter().take(64).enumerate() {
+            pad[i] = b ^ x;
+        }
+        pad
+    }
+
+    fn g(i: usize, msg: &[u8], paths: &[&[u8]]) -> Vec<u8> {
+        if i == 0 {
+            return base_hmac(msg).to_vec();
+        }
+        let v = paths[i - 1];
+        let ipad = pad_xor(v, 0x36);
+        let opad = pad_xor(v, 0x5c);
+        let mut buf = Vec::with_capacity(64 + msg.len());
+        buf.extend_from_slice(&ipad);
+        buf.extend_from_slice(msg);
+        let inner = g(i - 1, &buf, paths);
+        buf.clear();
+        buf.extend_from_slice(&opad);
+        buf.extend_from_slice(&inner);
+        g(i - 1, &buf, paths)
+    }
+
+    g(paths.len(), key, paths)
 }
 
 fn build_auth_id_plain(timestamp: u64, rand_bytes: &[u8; 4]) -> [u8; 16] {
@@ -655,14 +786,17 @@ fn aes_gcm_encrypt(plaintext: &[u8], aad: &[u8], key: &[u8], nonce: &[u8]) -> Re
 }
 
 /// Build the VMess AEAD request header, returning `(header_bytes, data_key, data_iv)`.
-fn build_request_header(target: &Target) -> Result<(Vec<u8>, [u8; 16], [u8; 16])> {
+pub fn build_request_header(target: &Target) -> Result<(Vec<u8>, [u8; 16], [u8; 16])> {
     let mut rng = rand::thread_rng();
 
     let data_iv: [u8; 16] = rng.gen();
     let data_key: [u8; 16] = rng.gen();
     let response_auth: u8 = rng.gen();
 
-    // options = ChunkStream(0x01) | GlobalPadding(0x04)
+    // options = ChunkStream(0x01) | ChunkMasking(0x04).  Per Xray's
+    // RequestOption bits: 0x01 ChunkStream, 0x04 ChunkMasking, 0x08
+    // GlobalPadding.  ChunkMasking enables the SHAKE-128 length mask; we do
+    // NOT set GlobalPadding, so chunks carry no trailing random padding.
     let options: u8 = 0x05;
     let padding_len: u8 = rng.gen_range(0..16);
     // security = AES-128-GCM (0x03)
@@ -713,6 +847,42 @@ fn build_request_header(target: &Target) -> Result<(Vec<u8>, [u8; 16], [u8; 16])
     plaintext.extend_from_slice(&checksum.to_be_bytes());
 
     Ok((plaintext, data_key, data_iv))
+}
+
+/// Build a VMess AEAD response header (server → client) using the response
+/// body key/IV (`sha256`-derived).  `payload` is the plaintext response header
+/// (typically `[0x00 version][echoed response-auth][0x00 0x00]`); the two AEAD
+/// sections (length + payload) are appended, matching Xray's
+/// `ServerSession.EncodeResponseHeader`.
+pub fn build_response_header(dn_key: &[u8; 16], dn_iv: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+    use aes_gcm::aead::{Aead, Payload};
+    let len_key = kdf(dn_key, &[b"AEAD Resp Header Len Key"]);
+    let len_iv = kdf(dn_iv, &[b"AEAD Resp Header Len IV"]);
+    let cipher = Aes128Gcm::new_from_slice(&len_key[..16]).expect("16-byte key");
+    let len_ct = cipher
+        .encrypt(
+            GcmNonce::from_slice(&len_iv[..12]),
+            (payload.len() as u16).to_be_bytes().as_slice(),
+        )
+        .expect("response header length encrypt");
+
+    let pay_key = kdf(dn_key, &[b"AEAD Resp Header Key"]);
+    let pay_iv = kdf(dn_iv, &[b"AEAD Resp Header IV"]);
+    let cipher = Aes128Gcm::new_from_slice(&pay_key[..16]).expect("16-byte key");
+    let pay_ct = cipher
+        .encrypt(
+            GcmNonce::from_slice(&pay_iv[..12]),
+            Payload {
+                msg: payload,
+                aad: b"",
+            },
+        )
+        .expect("response header payload encrypt");
+
+    let mut out = Vec::with_capacity(len_ct.len() + pay_ct.len());
+    out.extend_from_slice(&len_ct);
+    out.extend_from_slice(&pay_ct);
+    out
 }
 
 fn build_auth_token_md5(uuid: &[u8; 16], timestamp: u64) -> [u8; 16] {
@@ -841,6 +1011,62 @@ fn fnv1a_hash(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cross-check against the real Xray-core package (XTLS/Xray-core
+    /// v26.3.27): `NewID` (common/protocol/id.go), `KDF`/`KDF16`
+    /// (proxy/vmess/aead/kdf.go), `CreateAuthID` (aead/authid.go).  Values are
+    /// the authoritative output for UUID 6873ada6-be81-4e69-818a-699552ab63e2,
+    /// a fixed e_auid `1122..ff00` and nonce `0a0b..1011`:
+    ///   cmdKey          = abcd8e59fb7ffac0412e29b0741bafaa
+    ///   authKey(1-path) = 7123231f792a463a8881660f4b5d779d
+    ///   k16 len-key     = a85dd31521091db0b104f963750dd080
+    ///   k16 len-iv      = 09b0e8ff25ac2d9049dd73549c60ffed
+    ///   k16 hdr-key     = 759395837af5927df7f4188871b12deb
+    ///   k16 hdr-iv      = a49131ac86ae9ca8bdc0d06df6356723
+    ///   authID(ts,deadbeef) = 0f5e3ae90138b93a84dc7dee677d2774
+    #[test]
+    fn test_auth_id_matches_xray_reference() {
+        let uuid = parse_uuid("6873ada6-be81-4e69-818a-699552ab63e2").unwrap();
+        let cmd_key = compute_cmd_key(&uuid);
+        assert_eq!(cmd_key, hex("abcd8e59fb7ffac0412e29b0741bafaa"));
+
+        let auth_key_vec = kdf(&cmd_key, &[b"AES Auth ID Encryption"]);
+        let auth_key: [u8; 16] = auth_key_vec[..16].try_into().unwrap();
+        assert_eq!(auth_key, hex("7123231f792a463a8881660f4b5d779d"));
+
+        let e_auid = [
+            0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+            0xff, 0x00,
+        ];
+        let nonce = [0x0au8, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11];
+        let len_key = kdf(
+            &cmd_key,
+            &[b"VMess Header AEAD Key_Length", &e_auid, &nonce],
+        );
+        assert_eq!(&len_key[..16], &hex("a85dd31521091db0b104f963750dd080"));
+        let len_iv = kdf(
+            &cmd_key,
+            &[b"VMess Header AEAD Nonce_Length", &e_auid, &nonce],
+        );
+        assert_eq!(&len_iv[..16], &hex("09b0e8ff25ac2d9049dd73549c60ffed"));
+        let hdr_key = kdf(&cmd_key, &[b"VMess Header AEAD Key", &e_auid, &nonce]);
+        assert_eq!(&hdr_key[..16], &hex("759395837af5927df7f4188871b12deb"));
+        let hdr_iv = kdf(&cmd_key, &[b"VMess Header AEAD Nonce", &e_auid, &nonce]);
+        assert_eq!(&hdr_iv[..16], &hex("a49131ac86ae9ca8bdc0d06df6356723"));
+
+        let auth_id_plain = build_auth_id_plain(1_752_343_210, &[0xde, 0xad, 0xbe, 0xef]);
+        let e_auid_out = aes_ecb_encrypt_block(&auth_id_plain, &auth_key);
+        // plaintext 000000006872a2aadeadbeef30b7f7f7 under the verified auth key.
+        assert_eq!(e_auid_out, hex("0f5e3ae90138b93a84dc7dee677d2774"));
+    }
+
+    fn hex(s: &str) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for i in 0..16 {
+            out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
+        }
+        out
+    }
 
     #[test]
     fn test_parse_uuid() {
@@ -993,9 +1219,13 @@ mod tests {
 
             // Manually decode one chunk and re-encode as response.
             let mut vs = VmessDataStream::new(conn, server_up_key, server_up_iv);
+            // This stream is the *server* side of the loopback relay: it reads
+            // plain request chunks (no response header precedes them).
+            vs.skip_response_header();
             // Override downlink state to match what client sent.
-            vs.dn_key = server_dn_key;
-            vs.dn_nonce_base[..10].copy_from_slice(&server_dn_iv[..10]);
+            vs.dn_cipher =
+                Aes128Gcm::new_from_slice(&server_dn_key).expect("server downlink key is 16 bytes");
+            vs.dn_nonce_base.copy_from_slice(&server_dn_iv[2..12]);
             vs.dn_masker = LengthMasker::new(&server_dn_iv);
 
             let mut buf = [0u8; 64];
@@ -1006,6 +1236,7 @@ mod tests {
 
         let client_conn: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
         let mut client = VmessDataStream::new(client_conn, data_key, data_iv);
+        client.skip_response_header(); // loopback peer sends no response header
 
         client.write_all(b"hello vmess").await.unwrap();
         client.flush().await.unwrap();
@@ -1020,5 +1251,49 @@ mod tests {
         let mut m1 = LengthMasker::new(b"seed_a");
         let mut m2 = LengthMasker::new(b"seed_b");
         assert_ne!(m1.mask(), m2.mask());
+    }
+
+    /// The relay's downlink decrypts chunks the *server* uplink produced:
+    /// server-up uses SHA-256-derived key/IV, client-down derives the same
+    /// values inside `VmessDataStream::new`. Exercise that pairing directly
+    /// (no sockets — pure in-memory chunk round trip).
+    #[test]
+    fn test_downlink_decrypts_server_uplink_chunks() {
+        let data_key = [0x42u8; 16];
+        let data_iv = [0x17u8; 16];
+        let dk_hash = sha256(&data_key);
+        let div_hash = sha256(&data_iv);
+        let srv_key: [u8; 16] = dk_hash[..16].try_into().unwrap();
+        let srv_iv: [u8; 16] = div_hash[..16].try_into().unwrap();
+
+        let mut server = VmessDataStream::new(Box::new(tokio::io::duplex(1).0), srv_key, srv_iv);
+        let mut client = VmessDataStream::new(Box::new(tokio::io::duplex(1).0), data_key, data_iv);
+
+        eprintln!("client dn_nonce_base={:02x?}", client.dn_nonce_base);
+        let mut frame = Vec::new();
+        server.encrypt_chunk(b"ping", &mut frame).unwrap();
+
+        // 1) Fresh Aead::decrypt — the pre-optimization path.  First chunk
+        // nonce = [0x0000][srv_iv[2..12]] (Xray GenerateChunkNonce).
+        use aes_gcm::aead::Aead as _;
+        let nonce_bytes = VmessDataStream::make_nonce(0, &srv_iv[2..12].try_into().unwrap());
+        let fresh = Aes128Gcm::new_from_slice(&srv_key)
+            .unwrap()
+            .decrypt(GcmNonce::from_slice(&nonce_bytes), &frame[2..])
+            .expect("fresh Aead::decrypt must succeed");
+        assert_eq!(fresh, b"ping");
+
+        // 2) The stream's in-place decrypt (contract: ct+tag, no length prefix
+        // — poll_read consumes the masked length before calling it).
+        let mut buf = frame[2..].to_vec();
+        client.decrypt_chunk(&mut buf).unwrap();
+        assert_eq!(&buf[..4], b"ping");
+
+        // A second chunk with advanced counters must also pair.
+        let mut frame2 = Vec::new();
+        server.encrypt_chunk(b"pong", &mut frame2).unwrap();
+        let mut buf2 = frame2[2..].to_vec();
+        client.decrypt_chunk(&mut buf2).unwrap();
+        assert_eq!(&buf2[..4], b"pong");
     }
 }

@@ -2,7 +2,7 @@ use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criteri
 use proxychains_masq::proxy::{
     shadowsocks::{
         aead_decrypt, aead_encrypt, create_aead_chunk, decrypt_aead_chunk, encode_target_address,
-        evp_bytes_to_key, hkdf_derive, Cipher,
+        evp_bytes_to_key, hkdf_derive, AeadCipher, CfbState, Cipher,
     },
     Target,
 };
@@ -236,6 +236,40 @@ fn bench_aead_chunk_roundtrip(c: &mut Criterion) {
                 })
             },
         );
+
+        // Production relay pattern: the key schedule is built once per
+        // connection and the frame buffers are reused across chunks.
+        // `encrypt_chunk_to` / `decrypt_chunk_to` mirror the framing the
+        // stream wrapper uses in its poll_write / poll_read paths.
+        let cipher_obj = AeadCipher::new(Cipher::Chacha20Poly1305, &key).unwrap();
+        let mut out = Vec::new();
+        group.bench_with_input(
+            BenchmarkId::new("create_chacha20_cached", payload_len),
+            &payload,
+            |b, p| {
+                b.iter(|| {
+                    out.clear();
+                    cipher_obj
+                        .encrypt_chunk_to(0, black_box(p), &mut out)
+                        .unwrap();
+                    black_box(&out);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("decrypt_chacha20_cached", payload_len),
+            &chunk,
+            |b, ch| {
+                b.iter(|| {
+                    out.clear();
+                    cipher_obj
+                        .decrypt_chunk_to(0, black_box(ch), &mut out)
+                        .unwrap();
+                    black_box(&out);
+                })
+            },
+        );
     }
 
     group.finish();
@@ -270,6 +304,141 @@ fn bench_encode_target_address(c: &mut Criterion) {
     group.finish();
 }
 
+// ─── AES-CFB legacy stream cipher ────────────────────────────────────────────
+//
+// Legacy `aes-128-cfb` / `aes-256-cfb` ciphers (shadowsocks-libev compatible).
+// The relay mutates a reused buffer in place:
+//   poll_write: write_pending.clear() + extend + apply_encrypt
+//   poll_read:  plain.clear() + extend + apply_decrypt
+// The `_fresh` variants include the key-schedule + buffer alloc per call; the
+// `_cached` variants mirror the optimized in-place data path.
+
+fn bench_cfb(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cfb");
+    let key_128 = [0x11u8; 16];
+    let key_256 = [0x22u8; 32];
+    let iv = [0x33u8; 16];
+
+    for payload_len in [16usize, 256, 1400] {
+        let payload = vec![0x44u8; payload_len];
+        group.throughput(Throughput::Bytes(payload_len as u64));
+
+        group.bench_with_input(
+            BenchmarkId::new("encrypt_128_fresh", payload_len),
+            &payload,
+            |b, p| {
+                b.iter(|| {
+                    let mut st = CfbState::new_128(black_box(&key_128), &iv);
+                    let mut buf = p.to_vec();
+                    st.apply_encrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("encrypt_128_cached", payload_len),
+            &payload,
+            |b, p| {
+                let mut st = CfbState::new_128(&key_128, &iv);
+                let mut buf = Vec::with_capacity(payload_len + 16);
+                b.iter(|| {
+                    buf.clear();
+                    buf.extend_from_slice(p);
+                    st.apply_encrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("encrypt_256_fresh", payload_len),
+            &payload,
+            |b, p| {
+                b.iter(|| {
+                    let mut st = CfbState::new_256(black_box(&key_256), &iv);
+                    let mut buf = p.to_vec();
+                    st.apply_encrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("encrypt_256_cached", payload_len),
+            &payload,
+            |b, p| {
+                let mut st = CfbState::new_256(&key_256, &iv);
+                let mut buf = Vec::with_capacity(payload_len + 16);
+                b.iter(|| {
+                    buf.clear();
+                    buf.extend_from_slice(p);
+                    st.apply_encrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("decrypt_128_fresh", payload_len),
+            &payload,
+            |b, p| {
+                b.iter(|| {
+                    let mut st = CfbState::new_128(black_box(&key_128), &iv);
+                    let mut buf = p.to_vec();
+                    st.apply_decrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("decrypt_128_cached", payload_len),
+            &payload,
+            |b, p| {
+                let mut st = CfbState::new_128(&key_128, &iv);
+                let mut buf = Vec::with_capacity(payload_len + 16);
+                b.iter(|| {
+                    buf.clear();
+                    buf.extend_from_slice(p);
+                    st.apply_decrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("decrypt_256_fresh", payload_len),
+            &payload,
+            |b, p| {
+                b.iter(|| {
+                    let mut st = CfbState::new_256(black_box(&key_256), &iv);
+                    let mut buf = p.to_vec();
+                    st.apply_decrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+
+        group.bench_with_input(
+            BenchmarkId::new("decrypt_256_cached", payload_len),
+            &payload,
+            |b, p| {
+                let mut st = CfbState::new_256(&key_256, &iv);
+                let mut buf = Vec::with_capacity(payload_len + 16);
+                b.iter(|| {
+                    buf.clear();
+                    buf.extend_from_slice(p);
+                    st.apply_decrypt(&mut buf);
+                    black_box(&buf);
+                })
+            },
+        );
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_evp_bytes_to_key,
@@ -277,6 +446,7 @@ criterion_group!(
     bench_aead_encrypt,
     bench_aead_decrypt,
     bench_aead_chunk_roundtrip,
+    bench_cfb,
     bench_encode_target_address,
 );
 criterion_main!(benches);

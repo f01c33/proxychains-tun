@@ -1666,18 +1666,38 @@ fn kdf(key: &[u8], paths: &[&[u8]]) -> Vec<u8> {
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
 
-    let mut hmac_creator = <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").unwrap();
-    for path in paths {
-        let prev_result = hmac_creator.clone().finalize();
-        let mut inner_hmac =
-            <HmacSha256 as Mac>::new_from_slice(&prev_result.into_bytes()).unwrap();
-        inner_hmac.update(path);
-        hmac_creator = inner_hmac;
+    // Mirrors Xray-core's nested HMAC KDF (proxy/vmess/aead/kdf.go): each path
+    // step wraps the previous HMAC so G_i(m) = G_{i-1}(opad_i || G_{i-1}(ipad_i
+    // || m)) with ipad/opad from the path element zero-padded to the block size.
+    fn base_hmac(msg: &[u8]) -> [u8; 32] {
+        let mut m = <HmacSha256 as Mac>::new_from_slice(b"VMess AEAD KDF").unwrap();
+        m.update(msg);
+        m.finalize().into_bytes().into()
     }
-    let final_result = hmac_creator.finalize();
-    let mut key_hmac = <HmacSha256 as Mac>::new_from_slice(&final_result.into_bytes()).unwrap();
-    key_hmac.update(key);
-    key_hmac.finalize().into_bytes().to_vec()
+    fn pad_xor(v: &[u8], x: u8) -> [u8; 64] {
+        let mut pad = [x; 64];
+        for (i, b) in v.iter().take(64).enumerate() {
+            pad[i] = b ^ x;
+        }
+        pad
+    }
+    fn g(i: usize, msg: &[u8], paths: &[&[u8]]) -> Vec<u8> {
+        if i == 0 {
+            return base_hmac(msg).to_vec();
+        }
+        let v = paths[i - 1];
+        let ipad = pad_xor(v, 0x36);
+        let opad = pad_xor(v, 0x5c);
+        let mut buf = Vec::with_capacity(64 + msg.len());
+        buf.extend_from_slice(&ipad);
+        buf.extend_from_slice(msg);
+        let inner = g(i - 1, &buf, paths);
+        buf.clear();
+        buf.extend_from_slice(&opad);
+        buf.extend_from_slice(&inner);
+        g(i - 1, &buf, paths)
+    }
+    g(paths.len(), key, paths)
 }
 
 fn aes_ecb_decrypt_block(ciphertext: &[u8; 16], key: &[u8; 16]) -> [u8; 16] {
@@ -2223,7 +2243,7 @@ fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) 
         }
         b
     };
-    let expected_token = tuic_compute_token(&uuid_bytes, password);
+    let password = password.to_owned();
 
     tokio::spawn(async move {
         while let Some(conn) = endpoint.accept().await {
@@ -2231,8 +2251,18 @@ fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) 
                 Ok(c) => c,
                 Err(_) => continue,
             };
-            let expected_token = expected_token;
+            let (uuid_bytes, password) = (uuid_bytes, password.clone());
             tokio::spawn(async move {
+                // Expected auth token: RFC 5705 TLS exporter bound to the QUIC
+                // session (label = uuid, context = password) — matches the
+                // current TUIC spec; the legacy HMAC token is rejected.
+                let mut expected_token = [0u8; 32];
+                if conn
+                    .export_keying_material(&mut expected_token, &uuid_bytes, password.as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
                 // Authenticate: read the unidirectional stream.
                 let mut uni = match conn.accept_uni().await {
                     Ok(s) => s,
@@ -2258,12 +2288,12 @@ fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) 
                         Err(_) => break,
                     };
                     tokio::spawn(async move {
-                        // [version=0x05][cmd=0x08][addr_type][addr][port BE]
+                        // [version=0x05][cmd=0x01][addr_type][addr][port BE]
                         let mut header = [0u8; 2];
                         if recv.read_exact(&mut header).await.is_err() {
                             return;
                         }
-                        if header[0] != 0x05 || header[1] != 0x08 {
+                        if header[0] != 0x05 || header[1] != 0x01 {
                             return;
                         }
                         let mut atype = [0u8; 1];
@@ -2296,7 +2326,7 @@ fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) 
                                 let ipv6 = std::net::Ipv6Addr::from(ip);
                                 format!("[{ipv6}]:{port}")
                             }
-                            0x03 => {
+                            0x00 => {
                                 let mut len_b = [0u8; 1];
                                 if recv.read_exact(&mut len_b).await.is_err() {
                                     return;
@@ -2328,16 +2358,6 @@ fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) 
             });
         }
     });
-}
-
-/// Compute TUIC v5 auth token: HMAC-SHA256(key=password, data=uuid_bytes).
-fn tuic_compute_token(uuid_bytes: &[u8; 16], password: &str) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(password.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(uuid_bytes);
-    mac.finalize().into_bytes().into()
 }
 
 /// Build an HTTP/3 HEADERS frame from a QPACK payload.

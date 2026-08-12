@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use indexmap::IndexMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::{
+    pin::Pin,
+    task::{Context as TaskContext, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::{tls, tls::is_tls_port, vless_grpc, vless_ws, vless_xhttp, BoxStream, Target};
 
@@ -87,18 +91,18 @@ pub async fn connect(
             )
             .await?;
             do_handshake(&mut xhttp, &header).await?;
-            Ok(Box::new(xhttp))
+            Ok(Box::new(VlessResp::new(xhttp)))
         }
         "ws" | "websocket" => {
             let mut ws = vless_ws::connect(stream, cfg.sni, path, host_header, use_tls).await?;
             do_handshake(&mut ws, &header).await?;
-            Ok(Box::new(ws))
+            Ok(Box::new(VlessResp::new(ws)))
         }
         "httpupgrade" => {
             let mut hu =
                 vless_ws::connect_httpupgrade(stream, cfg.sni, path, host_header, use_tls).await?;
             do_handshake(&mut hu, &header).await?;
-            Ok(hu)
+            Ok(Box::new(VlessResp::new(hu)))
         }
         // Raw TCP (explicit or absent type field).
         "tcp" | "" => {
@@ -110,12 +114,12 @@ pub async fn connect(
                     .await
                     .context("vless: TLS handshake")?;
                 do_handshake(&mut tls_stream, &header).await?;
-                Ok(Box::new(tls_stream))
+                Ok(Box::new(VlessResp::new(tls_stream)))
             } else {
                 // security=none: send VLESS header over the plain TCP stream.
                 let mut stream = stream;
                 do_handshake(&mut stream, &header).await?;
-                Ok(stream)
+                Ok(Box::new(VlessResp::new(stream)))
             }
         }
         "grpc" => {
@@ -127,7 +131,7 @@ pub async fn connect(
             let mut grpc =
                 vless_grpc::connect(stream, cfg.sni, service_name, host_header, use_tls).await?;
             do_handshake(&mut grpc, &header).await?;
-            Ok(Box::new(grpc))
+            Ok(Box::new(VlessResp::new(grpc)))
         }
         // Unsupported transports (h2, quic, kcp, …): bail so the chain engine
         // records this proxy as failed and skips it on the next attempt.
@@ -137,12 +141,16 @@ pub async fn connect(
 
 // ─── VLESS protocol helpers ───────────────────────────────────────────────────
 
-/// Send the VLESS request header and read + validate the server response.
+/// Send the VLESS request header.
+///
+/// Does NOT read the server's response header here: real servers (Xray)
+/// transmit it lazily, only once they start relaying data back, so blocking on
+/// it before the caller sends any payload would deadlock.  The response header
+/// is consumed by the [`VlessResp`] wrapper on the first read instead.
 ///
 /// # Errors
 ///
-/// Returns an error if the write fails, the read fails, or the server returns
-/// a response version other than `0x00` (indicating this is not a VLESS server).
+/// Returns an error if the write or flush fails.
 async fn do_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     header: &[u8],
@@ -152,28 +160,120 @@ async fn do_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         .await
         .context("vless: send request header")?;
     stream.flush().await.context("vless: flush")?;
-
-    // Server response: [version 1B][addon_len 1B][addon_data addon_len B]
-    // The version byte MUST be 0x00; any other value means the remote is not a
-    // VLESS server (e.g. it returned an HTTP error) and the stream is corrupt.
-    let mut resp = [0u8; 2];
-    stream
-        .read_exact(&mut resp)
-        .await
-        .context("vless: read response header")?;
-    anyhow::ensure!(
-        resp[0] == 0x00,
-        "vless: unexpected response version 0x{:02x} (not a VLESS server?)",
-        resp[0]
-    );
-    if resp[1] > 0 {
-        let mut addon = vec![0u8; resp[1] as usize];
-        stream
-            .read_exact(&mut addon)
-            .await
-            .context("vless: read response addon")?;
-    }
     Ok(())
+}
+
+/// Strips the VLESS response header (`[version 1B][addon_len 1B][addon]`) from
+/// the front of the stream on the first read.
+///
+/// The version byte must be `0x00`; any other value means the remote is not a
+/// VLESS server (e.g. it returned an HTTP error) and the stream is corrupt.
+/// The header may arrive eagerly (mock servers) or lazily with the first data
+/// payload (real Xray) — either way it is consumed before any data is served.
+struct VlessResp<S> {
+    inner: S,
+    /// Accumulated first two bytes: version + addon length.
+    hdr: [u8; 2],
+    hdr_got: usize,
+    /// Response addon bytes still to consume (after `hdr` is complete).
+    addon_remaining: usize,
+}
+
+impl<S> VlessResp<S> {
+    fn new(inner: S) -> Self {
+        VlessResp {
+            inner,
+            hdr: [0u8; 2],
+            hdr_got: 0,
+            addon_remaining: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for VlessResp<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+
+        // Phase 1: accumulate the 2-byte response header.
+        while this.hdr_got < 2 {
+            let mut tmp = [0u8; 2];
+            let mut rb = ReadBuf::new(&mut tmp[this.hdr_got..]);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rb.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "vless: EOF before response header",
+                        )));
+                    }
+                    this.hdr[this.hdr_got..this.hdr_got + filled.len()].copy_from_slice(filled);
+                    this.hdr_got += filled.len();
+                }
+            }
+        }
+        if this.hdr_got == 2 {
+            this.hdr_got += 1; // mark header phase done (never re-entered)
+            let version = this.hdr[0];
+            if version != 0x00 {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "vless: unexpected response version 0x{version:02x} (not a VLESS server?)"
+                    ),
+                )));
+            }
+            this.addon_remaining = this.hdr[1] as usize;
+        }
+
+        // Phase 2: consume any response addon bytes.
+        while this.addon_remaining > 0 {
+            let n = this.addon_remaining.min(256);
+            let mut tmp = vec![0u8; n];
+            let mut rb = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = rb.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "vless: EOF in response addon",
+                        )));
+                    }
+                    this.addon_remaining -= filled.len();
+                }
+            }
+        }
+
+        // Phase 3: serve data from the inner stream.
+        Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for VlessResp<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 /// Build the binary VLESS v0 request header.
@@ -181,7 +281,9 @@ async fn do_handshake<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 /// Format: `[0x00][UUID 16B][addon_len=0x00][cmd=0x01][port 2B BE][addr_type][addr]`
 ///
 /// Address types: `0x01` = IPv4, `0x02` = domain (1-byte length prefix), `0x03` = IPv6.
-fn build_request_header(uuid_bytes: &[u8; 16], target: &Target) -> Vec<u8> {
+/// Build the VLESS request header (version 0, no addons): the 16-byte UUID,
+/// command byte, and address/port of `target`.
+pub fn build_request_header(uuid_bytes: &[u8; 16], target: &Target) -> Vec<u8> {
     let port_bytes = target.port().to_be_bytes();
     let (addr_type, addr_bytes): (u8, Vec<u8>) = match target {
         Target::Ip(ip, _) => match ip {
@@ -211,7 +313,8 @@ fn build_request_header(uuid_bytes: &[u8; 16], target: &Target) -> Vec<u8> {
 /// Accepts standard dashed UUID format (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`),
 /// 32-char hex without dashes, or a raw byte string (truncated/zero-padded to
 /// 16 bytes as a last-resort fallback).
-fn parse_uuid(uuid: &str) -> Result<[u8; 16]> {
+/// Parse a canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` UUID string.
+pub fn parse_uuid(uuid: &str) -> Result<[u8; 16]> {
     let hex: String = uuid.chars().filter(|c| *c != '-').collect();
     if hex.len() == 32 {
         let mut out = [0u8; 16];
