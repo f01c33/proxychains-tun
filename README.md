@@ -208,9 +208,6 @@ Verification is layered — a local no-mock Rust suite, an env-gated full-binary
 └── TASKS.md, PLAN.md           # per-requirement task/plan logs
 ```
 
-Tool runtime directories (`.cargo/`, `.bun/`, `.cache/`, `.claude/`, `.config/`,
-`.local/`, `.omp/`, `target/`) are environment/build state and git-ignored.
-
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md) for the full, detailed changelog. Highlights:
