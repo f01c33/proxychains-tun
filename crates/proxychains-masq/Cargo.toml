@@ -32,7 +32,7 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 rand = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
-smoltcp = { version = "0.11", features = ["async"] }
+smoltcp = { version = "0.11", features = ["async", "iface-max-addr-count-8"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }

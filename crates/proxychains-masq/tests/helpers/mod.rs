@@ -1,3 +1,7 @@
+// Shared in-process protocol servers for integration tests.  Each test binary
+// uses only a subset, so dead_code fires per-binary; the helpers are genuinely
+// shared across `proxy_protocols`, `chain_engine`, and `tunnel_integration`.
+#![allow(dead_code)]
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{
@@ -19,10 +23,19 @@ use hmac::{Hmac, Mac};
 #[allow(unused_imports)]
 use sha2::Sha256;
 
+use proxychains_masq::proxy::quic_stream;
+
 /// Bind to a random local port, accept connections, and echo bytes back.
 /// Returns the bound port and a hit counter.
 pub async fn echo_server() -> (u16, Arc<AtomicU32>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    echo_server_on("127.0.0.1:0").await
+}
+
+/// Like [`echo_server`] but on an arbitrary bind address — `0.0.0.0:0`
+/// reaches loopback IPs other than 127.0.0.1, which the v6 multi-target
+/// tunnel test's numeric fake hostnames rely on.
+pub async fn echo_server_on(bind: &str) -> (u16, Arc<AtomicU32>) {
+    let listener = TcpListener::bind(bind).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicU32::new(0));
     let hits2 = hits.clone();
@@ -503,22 +516,28 @@ pub async fn shadowsocks_server(cipher: &str, password: &str, hits: Arc<AtomicU3
                     return;
                 };
 
-                // ── Generate and send server salt ─────────────────────────────
-                let mut server_salt = vec![0u8; key_len];
-                use rand::RngCore;
-                rand::thread_rng().fill_bytes(&mut server_salt);
-                if client.write_all(&server_salt).await.is_err() {
-                    return;
-                }
-                let server_subkey = hkdf_derive(&master_key, &server_salt, key_len);
-
                 // ── Bidirectional AEAD relay ──────────────────────────────────
+                // shadowsocks-rust (the dominant real-world server) replies with
+                // its OWN salt + a subkey derived from it, nonces starting at 0.
+                // The crate client negotiates this on the first read; this helper
+                // deliberately mirrors the rust server so the interop is covered
+                // by the integration suite.
                 // client→upstream: AEAD-decrypt chunks from client (nonces start at 2)
-                // upstream→client: AEAD-encrypt data for client (nonces start at 0)
+                // upstream→client: send [salt][AEAD chunks under server subkey]
                 let (mut c_rx, mut c_tx) = tokio::io::split(client);
                 let (mut u_rx, mut u_tx) = upstream.into_split();
                 let ct = cipher_type;
                 let ck = client_subkey;
+                let mk = master_key.clone();
+
+                // ── Send the server salt + first AEAD chunk (or empty) ────────
+                let mut server_salt = vec![0u8; key_len];
+                use rand::RngCore;
+                rand::thread_rng().fill_bytes(&mut server_salt);
+                let server_subkey = hkdf_derive(&mk, &server_salt, key_len);
+                if c_tx.write_all(&server_salt).await.is_err() {
+                    return;
+                }
                 let sk = server_subkey;
 
                 let up = tokio::spawn(async move {
@@ -700,7 +719,10 @@ fn hkdf_derive(master_key: &[u8], salt: &[u8], output_len: usize) -> Vec<u8> {
     use sha1::Sha1;
     let hk = Hkdf::<Sha1>::new(Some(salt), master_key);
     let mut okm = vec![0u8; output_len];
-    hk.expand(b"shadowsocks", &mut okm).expect("hkdf expand");
+    // SIP004 subkey derivation: info string must be "ss-subkey" (see
+    // shadowsocks-libev src/aead.c) — keep in sync with the crate's
+    // src/proxy/shadowsocks.rs hkdf_derive.
+    hk.expand(b"ss-subkey", &mut okm).expect("hkdf expand");
     okm
 }
 
@@ -1746,7 +1768,7 @@ fn make_quic_server_config() -> (quinn::ServerConfig, Vec<u8>) {
     let cert = CertificateDer::from(cert_der.clone());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -1754,6 +1776,8 @@ fn make_quic_server_config() -> (quinn::ServerConfig, Vec<u8>) {
     .with_no_client_auth()
     .with_single_cert(vec![cert], key)
     .unwrap();
+    // Clients require the "hysteria" ALPN (v1.0.5 `DefaultALPN`).
+    server_config.alpn_protocols = vec![b"hysteria".to_vec()];
 
     let server_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_config).unwrap();
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_config));
@@ -1765,10 +1789,12 @@ fn make_quic_server_config() -> (quinn::ServerConfig, Vec<u8>) {
 
 /// A minimal Hysteria v1 server for testing.
 ///
-/// Implements the Hysteria v1 protocol:
+/// Implements the Hysteria v1.0.5 binary protocol (`pkg/core/protocol.go`):
 /// 1. Accept QUIC connection
-/// 2. On first stream, receive JSON auth and respond with `{"ok": true}`
-/// 3. On subsequent streams, parse TCP request frame and relay to target
+/// 2. First stream = control: `[version=3][sendBPS u64][recvBPS u64][authLen u16][auth]`,
+///    reply `serverHello [ok u8][sendBPS u64][recvBPS u64][msgLen u16][msg]`
+/// 3. Subsequent streams = TCP request: `[udp u8=0][hostLen u16][host][port u16]`,
+///    reply `serverResponse [ok u8][session u32][msgLen u16][msg]` then relay
 pub async fn start_hysteria_server(auth_str: &str) -> SocketAddr {
     let (server_config, _cert_der) = make_quic_server_config();
 
@@ -1783,6 +1809,38 @@ pub async fn start_hysteria_server(auth_str: &str) -> SocketAddr {
     )
     .unwrap();
 
+    spawn_hysteria_server(endpoint, auth_str);
+    addr
+}
+
+/// A minimal Hysteria v1 server whose datagrams are xplus-obfuscated with
+/// `obfs_key` (same wire format as `apernet/hysteria` v1.0.5). Used to prove
+/// the client's obfs socket interoperates with a real QUIC peer.
+pub async fn start_hysteria_obfs_server(auth_str: &str, obfs_key: &str) -> SocketAddr {
+    let (server_config, _cert_der) = make_quic_server_config();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let inner = runtime.wrap_udp_socket(socket.into_std().unwrap()).unwrap();
+    let obfs = Arc::new(proxychains_masq::proxy::hysteria::XplusUdpSocket::new(
+        inner,
+        obfs_key.as_bytes().to_vec(),
+    ));
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        obfs,
+        runtime,
+    )
+    .unwrap();
+
+    spawn_hysteria_server(endpoint, auth_str);
+    addr
+}
+
+fn spawn_hysteria_server(endpoint: quinn::Endpoint, auth_str: &str) {
     let auth_str = auth_str.to_owned();
     tokio::spawn(async move {
         while let Some(conn) = endpoint.accept().await {
@@ -1803,30 +1861,43 @@ pub async fn start_hysteria_server(auth_str: &str) -> SocketAddr {
                     if control_stream.is_none() {
                         let (mut send, mut recv) = stream;
 
-                        let mut auth_buf = vec![0u8; 4096];
-                        let n = match recv.read(&mut auth_buf).await {
-                            Ok(Some(n)) => n,
-                            _ => break,
-                        };
-                        let auth_msg: serde_json::Value =
-                            serde_json::from_slice(&auth_buf[..n]).unwrap();
-                        if auth_msg.get("auth_str").and_then(|v| v.as_str()) != Some(&auth_str) {
+                        // Protocol version byte (accept 2 or 3 like the real server).
+                        let mut ver = [0u8; 1];
+                        if recv.read_exact(&mut ver).await.is_err() || ver[0] < 2 || ver[0] > 3 {
+                            break;
+                        }
+                        // clientHello: sendBPS u64, recvBPS u64, authLen u16, auth.
+                        let mut rates = [0u8; 16];
+                        if recv.read_exact(&mut rates).await.is_err() {
+                            break;
+                        }
+                        let mut auth_len = [0u8; 2];
+                        if recv.read_exact(&mut auth_len).await.is_err() {
+                            break;
+                        }
+                        let auth_len = u16::from_be_bytes(auth_len) as usize;
+                        let mut auth_buf = vec![0u8; auth_len];
+                        if recv.read_exact(&mut auth_buf).await.is_err() {
+                            break;
+                        }
+                        if auth_buf != auth_str.as_bytes() {
                             break;
                         }
 
-                        let response = r#"{"ok":true,"msg":"welcome"}"#;
-                        send.write_all(response.as_bytes()).await.ok();
+                        // serverHello: ok=1, rates 0, empty message.
+                        let mut hello = vec![0x01u8];
+                        hello.extend_from_slice(&[0u8; 16]);
+                        hello.extend_from_slice(&0u16.to_be_bytes());
+                        send.write_all(&hello).await.ok();
                         control_stream = Some((send, recv));
                         continue;
                     }
 
                     let (mut send, mut recv) = stream;
                     tokio::spawn(async move {
-                        let mut frame_buf = [0u8; 1];
-                        if recv.read_exact(&mut frame_buf).await.is_err() {
-                            return;
-                        }
-                        if frame_buf[0] != 0x01 {
+                        // clientRequest: [udp u8][hostLen u16][host][port u16].
+                        let mut req_type = [0u8; 1];
+                        if recv.read_exact(&mut req_type).await.is_err() || req_type[0] != 0x00 {
                             return;
                         }
 
@@ -1852,6 +1923,14 @@ pub async fn start_hysteria_server(auth_str: &str) -> SocketAddr {
                         let port = u16::from_be_bytes(port_buf);
                         let target = format!("{host}:{port}");
 
+                        // serverResponse: ok=1, session 0, empty message.
+                        let mut resp = vec![0x01u8];
+                        resp.extend_from_slice(&[0u8; 4]);
+                        resp.extend_from_slice(&0u16.to_be_bytes());
+                        if send.write_all(&resp).await.is_err() {
+                            return;
+                        }
+
                         if let Ok(mut upstream) = TcpStream::connect(&target).await {
                             let (mut up_read, mut up_write) = upstream.split();
                             let _ = tokio::join!(
@@ -1864,14 +1943,89 @@ pub async fn start_hysteria_server(auth_str: &str) -> SocketAddr {
             });
         }
     });
+}
 
-    addr
+/// A Hysteria v1 server that accepts QUIC datagrams over a TCP stream
+/// (framed `[u16 BE len][datagram]`), as used when the client reaches the
+/// proxy as an inner chain hop through a relayed stream.  Returns the TCP
+/// listen port.
+pub async fn start_hysteria_server_framed(auth_str: &str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server_config, _cert_der) = make_quic_server_config();
+    let auth_str = auth_str.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_config = server_config.clone();
+            let auth_str = auth_str.clone();
+            tokio::spawn(async move {
+                let Ok((endpoint, _peer)) =
+                    quic_stream::server_endpoint_over_stream(server_config, Box::new(stream)).await
+                else {
+                    return;
+                };
+                spawn_hysteria_server(endpoint, &auth_str);
+            });
+        }
+    });
+    port
+}
+
+/// A Hysteria v1 obfs (xplus) server that accepts QUIC datagrams over a TCP
+/// stream (framed `[u16 BE len][datagram]`).  The xplus layer wraps the
+/// per-connection loopback socket, so the bytes crossing the stream are
+/// obfuscated exactly as on a real wire.  Returns the TCP listen port.
+pub async fn start_hysteria_obfs_server_framed(auth_str: &str, obfs_key: &str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server_config, _cert_der) = make_quic_server_config();
+    let auth_str = auth_str.to_owned();
+    let obfs_key = obfs_key.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_config = server_config.clone();
+            let auth_str = auth_str.clone();
+            let obfs_key = obfs_key.clone();
+            tokio::spawn(async move {
+                let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let quic_addr = socket.local_addr().unwrap();
+                let inner = runtime.wrap_udp_socket(socket).unwrap();
+                let obfs = Arc::new(proxychains_masq::proxy::hysteria::XplusUdpSocket::new(
+                    inner,
+                    obfs_key.as_bytes().to_vec(),
+                ));
+                let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                    quinn::EndpointConfig::default(),
+                    Some(server_config),
+                    obfs,
+                    runtime,
+                )
+                .unwrap();
+                let _peer = quic_stream::spawn_bridge(quic_addr, Box::new(stream))
+                    .await
+                    .unwrap();
+                spawn_hysteria_server(endpoint, &auth_str);
+            });
+        }
+    });
+    port
 }
 
 /// A minimal Hysteria2 server for testing.
 ///
 /// Listens on a QUIC endpoint, accepts connections, validates HTTP/3 CONNECT
-/// with `proxy-authorization: Basic :<password>`, and relays to the target.
+/// A minimal Hysteria2 server for testing, mirroring the real protocol
+/// (PROTOCOL.md): authenticate the connection via `POST /auth` with the
+/// `hysteria-auth` header (respond `:status: 233`), then accept TCPRequest
+/// streams (`[varint 0x401][addr][padding]`), reply with a raw TCPResponse
+/// status byte, and relay to the target.
 pub async fn start_hysteria2_server(password: &str) -> SocketAddr {
     let (server_config, _cert_der) = make_quic_server_config_h3();
 
@@ -1886,6 +2040,39 @@ pub async fn start_hysteria2_server(password: &str) -> SocketAddr {
     )
     .unwrap();
 
+    spawn_hysteria2_server(endpoint, password);
+    addr
+}
+
+/// A Hysteria2 server that accepts QUIC datagrams over a TCP stream (framed
+/// `[u16 BE len][datagram]`), as used when the client reaches the proxy as an
+/// inner chain hop through a relayed stream.  Returns the TCP listen port.
+pub async fn start_hysteria2_server_framed(password: &str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server_config, _cert_der) = make_quic_server_config_h3();
+    let password = password.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_config = server_config.clone();
+            let password = password.clone();
+            tokio::spawn(async move {
+                let Ok((endpoint, _peer)) =
+                    quic_stream::server_endpoint_over_stream(server_config, Box::new(stream)).await
+                else {
+                    return;
+                };
+                spawn_hysteria2_server(endpoint, &password);
+            });
+        }
+    });
+    port
+}
+
+fn spawn_hysteria2_server(endpoint: quinn::Endpoint, password: &str) {
     let password = password.to_owned();
     tokio::spawn(async move {
         while let Some(conn) = endpoint.accept().await {
@@ -1895,75 +2082,84 @@ pub async fn start_hysteria2_server(password: &str) -> SocketAddr {
             };
             let password = password.clone();
             tokio::spawn(async move {
+                // 1. Authenticate on the first bidirectional stream, inline, so
+                // no later stream can race ahead of the auth.
+                let (mut a_send, mut a_recv) = match conn.accept_bi().await {
+                    Ok(s) => s,
+                    Err(_) => return,
+                };
+                let payload = match read_h3_headers(&mut a_recv).await {
+                    Some(p) => p,
+                    None => return,
+                };
+                let auth_val = extract_qpack_literal(&payload, b"hysteria-auth");
+                if auth_val.as_deref() != Some(password.as_str()) {
+                    return;
+                }
+                // Respond `:status: 233` (HyOK) as a literal field (233 is not
+                // in the QPACK static table) plus the UDP flag.
+                let mut qpack = vec![0x00u8, 0x00];
+                qpack.extend(encode_literal_header(b":status", b"233"));
+                qpack.extend(encode_literal_header(b"hysteria-udp", b"true"));
+                if a_send.write_all(&h3_headers_frame(qpack)).await.is_err() {
+                    return;
+                }
+
+                // 2. TCP request streams.
                 loop {
                     let (mut send, mut recv) = match conn.accept_bi().await {
                         Ok(s) => s,
                         Err(_) => break,
                     };
-                    let password = password.clone();
                     tokio::spawn(async move {
-                        // Read HTTP/3 HEADERS frame: type varint + length varint + payload.
-                        let frame_type = match h3_read_varint(&mut recv).await {
+                        // TCP request: `[varint 0x401][varint len][host:port][pad]`.
+                        let req_id = match h3_read_varint(&mut recv).await {
                             Ok(v) => v,
                             Err(_) => return,
                         };
-                        if frame_type != 0x01 {
+                        if req_id != 0x401 {
                             return;
                         }
-                        let frame_len = match h3_read_varint(&mut recv).await {
+                        let addr_len = match h3_read_varint(&mut recv).await {
                             Ok(v) => v,
                             Err(_) => return,
                         };
-                        if frame_len > 4096 {
+                        if addr_len > 512 {
                             return;
                         }
-                        let mut payload = vec![0u8; frame_len as usize];
-                        if recv.read_exact(&mut payload).await.is_err() {
+                        let mut addr = vec![0u8; addr_len as usize];
+                        if recv.read_exact(&mut addr).await.is_err() {
+                            return;
+                        }
+                        let target = String::from_utf8_lossy(&addr).to_string();
+                        // Consume the trailing padding field so it never leaks
+                        // into the relayed byte stream.
+                        if h3_read_varint(&mut recv).await.is_err() {
                             return;
                         }
 
-                        // Skip the 2-byte QPACK Required Insert Count + Base.
-                        // Scan for ':authority' literal to extract the target.
-                        let authority = extract_qpack_literal(&payload, b":authority");
-                        let target = match authority {
-                            Some(a) => a,
-                            None => return,
-                        };
-
-                        // Validate proxy-authorization if password is set.
-                        if !password.is_empty() {
-                            let expected_creds =
-                                format!("Basic {}", base64_encode(&format!(":{password}")));
-                            let auth_val = extract_qpack_literal(&payload, b"proxy-authorization");
-                            if auth_val.as_deref() != Some(&expected_creds) {
-                                return;
+                        match TcpStream::connect(&target).await {
+                            Ok(mut upstream) => {
+                                // TCPResponse: status 0x00 (OK), empty message.
+                                if send.write_all(&[0x00, 0x00, 0x00]).await.is_err() {
+                                    return;
+                                }
+                                let (mut up_read, mut up_write) = upstream.split();
+                                let _ = tokio::join!(
+                                    tokio::io::copy(&mut recv, &mut up_write),
+                                    tokio::io::copy(&mut up_read, &mut send),
+                                );
                             }
-                        }
-
-                        // Respond: HTTP/3 HEADERS frame with :status: 200.
-                        // QPACK payload: [0x00, 0x00, 0xd9]
-                        // 0xd9 = 0xC0 | 25 = indexed static entry 25 (:status: 200)
-                        // per quic-go's QPACK static table (used by Hysteria2 servers).
-                        let resp_qpack = vec![0x00u8, 0x00, 0xd9];
-                        let resp_frame = h3_headers_frame(resp_qpack);
-                        if send.write_all(&resp_frame).await.is_err() {
-                            return;
-                        }
-
-                        if let Ok(mut upstream) = TcpStream::connect(&target).await {
-                            let (mut up_read, mut up_write) = upstream.split();
-                            let _ = tokio::join!(
-                                tokio::io::copy(&mut recv, &mut up_write),
-                                tokio::io::copy(&mut up_read, &mut send),
-                            );
+                            Err(_) => {
+                                // TCPResponse: status 0x01 (error).
+                                let _ = send.write_all(&[0x01, 0x01, b'E']).await;
+                            }
                         }
                     });
                 }
             });
         }
     });
-
-    addr
 }
 
 /// A minimal TUIC v5 server for testing.
@@ -1984,6 +2180,41 @@ pub async fn start_tuic_server(uuid_str: &str, password: &str) -> SocketAddr {
     )
     .unwrap();
 
+    spawn_tuic_server(endpoint, uuid_str, password);
+    addr
+}
+
+/// A TUIC v5 server that accepts QUIC datagrams over a TCP stream (framed
+/// `[u16 BE len][datagram]`), as used when the client reaches the proxy as an
+/// inner chain hop through a relayed stream.  Returns the TCP listen port.
+pub async fn start_tuic_server_framed(uuid_str: &str, password: &str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (server_config, _cert_der) = make_quic_server_config_uni();
+    let uuid_str = uuid_str.to_owned();
+    let password = password.to_owned();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let server_config = server_config.clone();
+            let uuid_str = uuid_str.clone();
+            let password = password.clone();
+            tokio::spawn(async move {
+                let Ok((endpoint, _peer)) =
+                    quic_stream::server_endpoint_over_stream(server_config, Box::new(stream)).await
+                else {
+                    return;
+                };
+                spawn_tuic_server(endpoint, &uuid_str, &password);
+            });
+        }
+    });
+    port
+}
+
+fn spawn_tuic_server(endpoint: quinn::Endpoint, uuid_str: &str, password: &str) {
     let uuid_bytes: [u8; 16] = {
         let no_dashes: String = uuid_str.chars().filter(|c| *c != '-').collect();
         let mut b = [0u8; 16];
@@ -2097,8 +2328,6 @@ pub async fn start_tuic_server(uuid_str: &str, password: &str) -> SocketAddr {
             });
         }
     });
-
-    addr
 }
 
 /// Compute TUIC v5 auth token: HMAC-SHA256(key=password, data=uuid_bytes).
@@ -2118,6 +2347,58 @@ fn h3_headers_frame(qpack_payload: Vec<u8>) -> Vec<u8> {
     frame.extend(h3_encode_varint(qpack_payload.len() as u64));
     frame.extend(qpack_payload);
     frame
+}
+
+/// Read an HTTP/3 HEADERS frame (type 0x01) payload from a stream.
+async fn read_h3_headers(recv: &mut quinn::RecvStream) -> Option<Vec<u8>> {
+    let frame_type = h3_read_varint(recv).await.ok()?;
+    if frame_type != 0x01 {
+        return None;
+    }
+    let frame_len = h3_read_varint(recv).await.ok()?;
+    if frame_len > 4096 {
+        return None;
+    }
+    let mut payload = vec![0u8; frame_len as usize];
+    recv.read_exact(&mut payload).await.ok()?;
+    Some(payload)
+}
+
+/// Encode a QPACK literal field line with a literal name (RFC 9204 §4.5.6):
+/// `0b001_N_H_nnn`, no Huffman, 3-bit name length prefix.  Mirrors the client's
+/// encoder so the two interop byte-for-byte.
+fn encode_literal_header(name: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let name_len_enc = qpack_encode_int(name.len(), 3);
+    out.push(0b0010_0000 | (name_len_enc[0] & 0x07));
+    out.extend_from_slice(&name_len_enc[1..]);
+    out.extend_from_slice(name);
+    out.extend(qpack_encode_string(value));
+    out
+}
+
+/// QPACK integer with a `prefix_bits`-wide first-octet field (RFC 9204 §3.2.1).
+fn qpack_encode_int(value: usize, prefix_bits: u8) -> Vec<u8> {
+    let max = (1usize << prefix_bits) - 1;
+    if value < max {
+        return vec![value as u8];
+    }
+    let mut out = vec![max as u8];
+    let mut n = value - max;
+    while n >= 128 {
+        out.push((n as u8 & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+    out
+}
+
+/// QPACK string literal (RFC 9204 §4.1.2): H=0 flag + 7-bit length prefix.
+fn qpack_encode_string(s: &[u8]) -> Vec<u8> {
+    let mut len_enc = qpack_encode_int(s.len(), 7);
+    len_enc[0] &= 0x7f;
+    len_enc.extend_from_slice(s);
+    len_enc
 }
 
 /// Encode an HTTP/3 variable-length integer.
@@ -2700,19 +2981,17 @@ pub async fn vless_grpc_server(uuid: &str, hits: Arc<AtomicU32>) -> u16 {
                             raw.extend_from_slice(&chunk);
                         }
                     }
-                    while raw.len() >= 5 {
+                    if raw.len() >= 5 {
                         let msg_len = u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
                         let full = 5 + msg_len;
-                        if raw.len() < full {
-                            break;
+                        if raw.len() >= full {
+                            let hunk = match GrpcTestHunk::decode(&raw[5..full]) {
+                                Ok(h) => h,
+                                Err(_) => return,
+                            };
+                            raw.drain(..full);
+                            vless_hdr = Some(hunk.data.to_vec());
                         }
-                        let hunk = match GrpcTestHunk::decode(&raw[5..full]) {
-                            Ok(h) => h,
-                            Err(_) => return,
-                        };
-                        raw.drain(..full);
-                        vless_hdr = Some(hunk.data.to_vec());
-                        break;
                     }
                 }
 

@@ -18,11 +18,10 @@
 //! ```
 
 use std::{
-    collections::HashMap,
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     os::unix::io::AsRawFd,
     sync::Arc,
     thread,
@@ -37,7 +36,7 @@ use smoltcp::{
     time::{Duration as SmolDuration, Instant as SmolInstant},
     wire::{
         HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Address,
-        Ipv4Packet, TcpPacket, UdpPacket,
+        Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket, UdpPacket,
     },
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +44,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     runtime::Handle,
     sync::mpsc,
+    time::{sleep_until, Duration, Instant},
 };
 use tracing::{debug, warn};
 
@@ -154,6 +154,10 @@ struct FlowInfo {
     /// (`proxy_r.read() == Ok(0)`).  When `false`, the relay failed (proxy
     /// error, mid-stream reset, etc.) and the smoltcp socket should be aborted.
     clean_close: Arc<AtomicBool>,
+    /// The IPv6 destination of this flow, if it is an IPv6 flow.  Used by the
+    /// poll loop's reconciliation to keep `ip_addrs` registrations alive
+    /// exactly as long as their flows.
+    v6_dst: Option<IpAddress>,
 }
 
 // ─── ProxyChainTunnel ─────────────────────────────────────────────────────────
@@ -212,6 +216,51 @@ const SOCKET_BUF: usize = 64 * 1024;
 /// Maximum time to wait on the TUN fd between smoltcp polls.
 const MAX_POLL_WAIT_MS: u64 = 5;
 
+/// How long an abandoned TCP handshake may sit in `pending` before its socket
+/// and (for v6) its registered dst address are reaped.  smoltcp eventually
+/// aborts SYN_RECEIVED sockets after ~10 retransmissions, but that can take
+/// minutes; reap the dead weight ourselves once this window elapses so the
+/// fixed-size `ip_addrs` list and the socket set stay reclaimable.
+const PENDING_REAP_SECS: Duration = Duration::from_secs(30);
+
+// IPv6 fake-IP space (`fd00::/64`, ULA).  The smoltcp interface always owns
+// `fd00::2/64` and routes the whole space via itself (any_ip), so every v6
+// flow that reaches the TUN is proxied — there is no v6 host-egress path.
+// The child namespace mirrors this with `fd00::1/64` + a default v6 route
+// through the TUN (see bin/proxychains-tun child_setup).
+const TUN_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+const TUN_IPV6_PREFIX: u8 = 64;
+
+/// Register `addr` as a /128 on the smoltcp interface so `process_ipv6`
+/// accepts packets addressed to it.  smoltcp's `any_ip` is IPv4-only and
+/// `has_ip_addr` is an exact match, so every v6 destination a flow targets
+/// must be explicitly assigned.  Returns `true` if the address is registered
+/// after the call.  The address list is small and fixed
+/// (`IFACE_MAX_ADDR_COUNT`; raised from 2 to 8 via the smoltcp
+/// `iface-max-addr-count-8` feature, leaving 6 dynamic slots for concurrent
+/// distinct v6 destinations): when it is full the push fails and the address
+/// is left unregistered so the caller retries once a slot frees (raise the
+/// cap by bumping the feature, or by setting `SMOLTCP_IFACE_MAX_ADDR_COUNT`
+/// for smoltcp's build script, if 6 concurrent destinations is ever too few).
+fn register_v6_dst(
+    iface: &mut Interface,
+    v6_dsts: &mut HashSet<IpAddress>,
+    addr: IpAddress,
+) -> bool {
+    let mut pushed = false;
+    iface.update_ip_addrs(|addrs| {
+        pushed = addrs.push(IpCidr::new(addr, 128)).is_ok();
+    });
+    if pushed {
+        v6_dsts.insert(addr);
+        true
+    } else {
+        v6_dsts.remove(&addr);
+        warn!("v6 dst {addr} not registered: smoltcp ip_addrs full");
+        false
+    }
+}
+
 fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()> {
     let mtu = 1500usize;
 
@@ -231,6 +280,8 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
     iface.update_ip_addrs(|addrs| {
         let cidr = IpCidr::new(IpAddress::Ipv4(config.tun_ip.into()), config.prefix_len);
         let _ = addrs.push(cidr);
+        let cidr6 = IpCidr::new(IpAddress::Ipv6(TUN_IPV6.into()), TUN_IPV6_PREFIX);
+        let _ = addrs.push(cidr6);
     });
     // With any_ip enabled, smoltcp still requires a route to exist for the
     // destination IP before it will accept the packet.  A default route
@@ -239,6 +290,10 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
         .routes_mut()
         .add_default_ipv4_route(Ipv4Address::from(config.tun_ip))
         .expect("smoltcp route table is full");
+    iface
+        .routes_mut()
+        .add_default_ipv6_route(Ipv6Address::from(TUN_IPV6))
+        .expect("smoltcp route table is full");
 
     let mut sockets = SocketSet::new(vec![]);
     let engine = Arc::new(ChainEngine::new(config.chain));
@@ -246,11 +301,45 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
     let dns_ip = config.dns_ip;
 
     // pending:  SYN seen, socket created, waiting for smoltcp to complete the
-    //           three-way handshake.  Key = 4-tuple, value = socket handle.
-    let mut pending: HashMap<(IpEndpoint, IpEndpoint), SocketHandle> = HashMap::new();
+    //           three-way handshake.  Key = 4-tuple, value = (socket handle,
+    //           insertion time — used to reap abandoned handshakes).
+    let mut pending: HashMap<(IpEndpoint, IpEndpoint), (SocketHandle, Instant)> = HashMap::new();
+
+    // v6 dsts dynamically registered as /128 addresses on the smoltcp
+    // interface (see [`register_v6_dst`]).  The poll loop's reconciliation
+    // (step 7) keeps this exactly equal to the set of pushed addresses.
+    let mut v6_dsts: HashSet<IpAddress> = HashSet::new();
 
     // active:   Established flows with running relay tasks.
     let mut active: HashMap<SocketHandle, FlowInfo> = HashMap::new();
+
+    // Pre-create a listening socket for a brand-new TCP flow (v4 or v6) and
+    // record the pending entry with a timestamp for the handshake reaper.
+    let open_flow = |sockets: &mut SocketSet,
+                     pending: &mut HashMap<(IpEndpoint, IpEndpoint), (SocketHandle, Instant)>,
+                     src: IpEndpoint,
+                     dst: IpEndpoint| {
+        if let std::collections::hash_map::Entry::Vacant(e) = pending.entry((src, dst)) {
+            // IpEndpoint is Copy, so we can borrow the key from the entry.
+            let listen_dst = e.key().1;
+            let mut sock = TcpSocket::new(
+                tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
+                tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
+            );
+            // Listen on the exact destination endpoint so that concurrent
+            // connections to different IPs on the same port each get their
+            // own socket.
+            let listen_ep = IpListenEndpoint {
+                addr: Some(listen_dst.addr),
+                port: listen_dst.port,
+            };
+            if sock.listen(listen_ep).is_ok() {
+                let handle = sockets.add(sock);
+                e.insert((handle, Instant::now()));
+                debug!("new TCP flow {src} → {listen_dst}");
+            }
+        }
+    };
 
     let mut read_buf = vec![0u8; mtu + 4];
 
@@ -280,28 +369,20 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
             }
 
             // Inspect before handing to smoltcp so we can pre-create a
-            // listening socket for brand-new TCP flows.
+            // listening socket for brand-new TCP flows (v4 or v6).
             if let Some((src, dst)) = extract_tcp_syn(&pkt) {
-                if let std::collections::hash_map::Entry::Vacant(e) = pending.entry((src, dst)) {
-                    // IpEndpoint is Copy, so we can borrow the key from the entry.
-                    let listen_dst = e.key().1;
-                    let mut sock = TcpSocket::new(
-                        tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
-                        tcp::SocketBuffer::new(vec![0u8; SOCKET_BUF]),
-                    );
-                    // Listen on the exact destination endpoint so that
-                    // concurrent connections to different IPs on the same port
-                    // each get their own socket.
-                    let listen_ep = IpListenEndpoint {
-                        addr: Some(listen_dst.addr),
-                        port: listen_dst.port,
-                    };
-                    if sock.listen(listen_ep).is_ok() {
-                        let handle = sockets.add(sock);
-                        e.insert(handle);
-                        debug!("new TCP flow {src} → {listen_dst}");
-                    }
+                open_flow(&mut sockets, &mut pending, src, dst);
+            } else if let Some((src, dst)) = extract_tcp_syn_v6(&pkt) {
+                // smoltcp's `any_ip` is IPv4-only; `process_ipv6` drops
+                // packets whose destination is not exactly one of the
+                // interface's addresses (`has_ip_addr` is an exact match).
+                // Register each fresh v6 dst before handing the SYN over;
+                // reconciliation (step 7) unregisters it once the last flow
+                // to it ends.
+                if !v6_dsts.contains(&dst.addr) {
+                    register_v6_dst(&mut iface, &mut v6_dsts, dst.addr);
                 }
+                open_flow(&mut sockets, &mut pending, src, dst);
             }
             // Feed the packet into the smoltcp device buffer.
             device.rx = Some(pkt);
@@ -316,25 +397,42 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
         }
 
         // ── 5. Promote pending sockets that finished the handshake ─────────
-        pending.retain(|(_src, dst), &mut handle| {
+        pending.retain(|(_src, dst), &mut (handle, born)| {
             let sock = sockets.get_mut::<TcpSocket>(handle);
+
+            // Reap abandoned handshakes.  A socket stuck in SYN_RECEIVED past
+            // the window (the child never finished the 3-way handshake) leaks
+            // its pending entry, its smoltcp socket slot and — for v6 — its
+            // registered dst address.  A socket that already closed (RST or
+            // timeout race) has nothing left to promote either.  Drop both.
+            if sock.state() == tcp::State::SynReceived {
+                if born.elapsed() > PENDING_REAP_SECS {
+                    sockets.remove(handle);
+                    return false;
+                }
+                return true;
+            }
             // `may_send()` is true only in ESTABLISHED or CLOSE_WAIT, meaning
             // the three-way handshake has fully completed.  `is_active()` is
             // also true in SYN_RECEIVED, which is too early to relay data.
             if !sock.may_send() {
-                return true;
+                sockets.remove(handle);
+                return false;
             }
 
             // Build the proxy target: resolve fake IP to hostname if mapped.
+            // Fake v4 → `subnet.x.x.x`; fake v6 → `fd00::/64`; both resolve
+            // to the original hostname, so the chain sees a domain target.
+            // Non-fake literals (e.g. a hardcoded public v6 IP) are proxied
+            // as literal IP targets — the packet never leaves host egress.
             let target = {
                 let ip: IpAddr = match dst.addr {
                     IpAddress::Ipv4(a) => IpAddr::V4(Ipv4Addr::from(a)),
                     IpAddress::Ipv6(a) => IpAddr::V6(a.into()),
                 };
-                let hostname = if let IpAddr::V4(v4) = ip {
-                    dns_map.lookup_hostname(v4)
-                } else {
-                    None
+                let hostname = match ip {
+                    IpAddr::V4(v4) => dns_map.lookup_hostname(v4),
+                    IpAddr::V6(v6) => dns_map.lookup_hostname_v6(v6),
                 };
                 match hostname {
                     Some(h) => Target::Host(h, dst.port),
@@ -364,6 +462,10 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
                     from_relay: from_relay_rx,
                     write_queue: VecDeque::new(),
                     clean_close,
+                    v6_dst: match dst.addr {
+                        IpAddress::Ipv6(_) => Some(dst.addr),
+                        _ => None,
+                    },
                 },
             );
             false // remove from pending
@@ -480,6 +582,43 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
             }
             true
         });
+
+        // ── 7. Reconcile dynamically registered v6 destinations ────────────
+        // smoltcp's `any_ip` is IPv4-only and `process_ipv6` requires the dst
+        // to be exactly assigned (`has_ip_addr` is an exact match), so each
+        // fresh v6 destination is registered as a /128 when its first flow
+        // appears (SYN branch).  Keep the registration alive exactly as long
+        // as at least one pending or active flow targets it: drop it when the
+        // last flow ends (or is reaped in step 5), and (re)try registrations
+        // that failed while the fixed-size `ip_addrs` list was full — this
+        // self-heals once a slot frees.
+        let mut live: Option<HashSet<IpAddress>> = None;
+        for (_, dst) in pending.keys() {
+            if matches!(dst.addr, IpAddress::Ipv6(_)) {
+                live.get_or_insert_with(|| HashSet::with_capacity(pending.len() + active.len()))
+                    .insert(dst.addr);
+            }
+        }
+        for info in active.values() {
+            if let Some(addr) = info.v6_dst {
+                live.get_or_insert_with(|| HashSet::with_capacity(pending.len() + active.len()))
+                    .insert(addr);
+            }
+        }
+        if let Some(live) = live {
+            // Unregister dsts with no live flow.
+            let to_remove: Vec<IpAddress> = v6_dsts.difference(&live).copied().collect();
+            for a in to_remove {
+                iface.update_ip_addrs(|addrs| addrs.retain(|c| c.address() != a));
+                v6_dsts.remove(&a);
+            }
+            // (Re)try registering dsts that are live but not yet registered
+            // (fresh flows, or earlier attempts that hit a full list).
+            let to_add: Vec<IpAddress> = live.difference(&v6_dsts).copied().collect();
+            for a in to_add {
+                register_v6_dst(&mut iface, &mut v6_dsts, a);
+            }
+        }
     }
 }
 
@@ -487,6 +626,25 @@ fn poll_loop(config: TunnelConfig, mut tun_file: File, rt: Handle) -> Result<()>
 
 /// Async task: connect through the proxy chain and ferry bytes between the
 /// smoltcp socket (via channels) and the real proxy connection.
+/// Maximum bytes of client request data buffered for proxy retry.
+///
+/// HTTP requests (including headers) are almost always well under 64 KiB.
+/// Once the buffer is full, retries are no longer possible because we cannot
+/// replay unseen data.
+const RELAY_CLIENT_BUF_LIMIT: usize = 64 * 1024;
+
+/// Seconds to wait for the first byte from the proxy after forwarding client
+/// data.  Proxies that accept the TCP connection but never forward data
+/// (dead servers, wrong-password Shadowsocks, honeypots) are detected and
+/// swapped out within this window.  10 s gives legitimately slow free proxies
+/// enough time to respond while still catching phantom-OK failures.
+const RELAY_FIRST_BYTE_SECS: u64 = 10;
+
+/// Maximum number of transparent proxy swaps per flow.
+/// Two retries × 10 s first-byte window = 20 s worst case, leaving room
+/// inside the e2e PROC_TIMEOUT for the actual HTTP response.
+const RELAY_MAX_RETRIES: u8 = 2;
+
 async fn relay_flow(
     engine: Arc<ChainEngine>,
     target: Target,
@@ -494,85 +652,154 @@ async fn relay_flow(
     smol_tx: mpsc::Sender<Vec<u8>>,
     clean_close: Arc<AtomicBool>,
 ) {
-    let proxy: BoxStream = match engine.connect(target.clone()).await {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("relay: failed to connect to {target}: {e:#}");
-            return;
-        }
-    };
-
-    let (mut proxy_r, mut proxy_w) = tokio::io::split(proxy);
-    let mut buf = vec![0u8; 16384];
-
-    // Half-close flags: each direction closes independently.
-    //
-    // `proxy_done`:  proxy sent FIN on its write side (Ok(0) from proxy_r).
-    //               We still forward any remaining smol_rx data to proxy_w
-    //               because the proxy's READ side may still be open.
-    // `smol_done`:  smoltcp closed the channel (smol_rx returned None), meaning
-    //               curl has disconnected or finished sending.  Shut down proxy_w
-    //               so the proxy sees EOF on its read side.
-    let mut proxy_done = false;
+    // Client data buffered for replay when a dead proxy is swapped out.
+    // Capped at RELAY_CLIENT_BUF_LIMIT; once full, retries are disabled.
+    let mut client_buf: Vec<u8> = Vec::new();
+    let mut buf_replay_possible = true;
+    let mut relay_retries: u8 = 0;
     let mut smol_done = false;
 
-    loop {
-        if proxy_done && smol_done {
-            break;
+    'reconnect: loop {
+        // Connect (or reconnect) through the proxy chain.
+        let proxy: BoxStream = match engine.connect(target.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("relay: failed to connect to {target}: {e:#}");
+                return;
+            }
+        };
+
+        let (mut proxy_r, mut proxy_w) = tokio::io::split(proxy);
+        let mut buf = vec![0u8; 16384];
+        let mut proxy_done = false;
+        // True once we receive the first byte from the proxy — at that point
+        // the proxy is confirmed live and we stop timing.
+        let mut proxy_responded = false;
+        // Whether the first-byte deadline has been armed (i.e. we've sent at
+        // least one byte to the proxy and are waiting for a response).
+        let mut deadline_armed = false;
+
+        // Persistent sleep future used for the first-byte timeout.  Pinned so
+        // it keeps its internal state across `select!` iterations instead of
+        // being re-created (and re-starting the clock) on every loop.
+        // Initially parked 24 h in the future so it never fires by accident.
+        let far_future = Instant::now() + Duration::from_secs(86400);
+        let mut deadline_sleep = std::pin::pin!(sleep_until(far_future));
+
+        // Replay any client data buffered from a previous (dead) proxy.
+        if !client_buf.is_empty() {
+            if let Err(e) = proxy_w.write_all(&client_buf).await {
+                debug!("relay: replay write error for {target}: {e}");
+                // New proxy also failed immediately; give up.
+                return;
+            }
+            // Arm the deadline immediately after replaying buffered data.
+            let dl = Instant::now() + Duration::from_secs(RELAY_FIRST_BYTE_SECS);
+            deadline_sleep.as_mut().reset(dl);
+            deadline_armed = true;
         }
-        tokio::select! {
-            // smoltcp → proxy  (skip when smol is already done)
-            data = smol_rx.recv(), if !smol_done => {
-                match data {
-                    None => {
-                        debug!("relay: smoltcp→proxy EOF for {target}");
-                        smol_done = true;
-                        // Signal end-of-stream to the proxy so it can flush/close.
-                        proxy_w.shutdown().await.ok();
-                    }
-                    Some(d) => {
-                        debug!(
-                            "relay: client→proxy {} B for {target} [{:02x?}…]",
-                            d.len(),
-                            &d[..d.len().min(8)]
-                        );
-                        if let Err(e) = proxy_w.write_all(&d).await {
-                            debug!("relay: proxy write error for {target}: {e}");
-                            break;
+
+        loop {
+            if proxy_done && smol_done {
+                break 'reconnect;
+            }
+
+            tokio::select! {
+                // smoltcp → proxy
+                data = smol_rx.recv(), if !smol_done => {
+                    match data {
+                        None => {
+                            debug!("relay: smoltcp→proxy EOF for {target}");
+                            smol_done = true;
+                            proxy_w.shutdown().await.ok();
+                        }
+                        Some(d) => {
+                            debug!(
+                                "relay: client→proxy {} B for {target} [{:02x?}…]",
+                                d.len(),
+                                &d[..d.len().min(8)]
+                            );
+                            // Buffer for potential replay, up to the cap.
+                            if buf_replay_possible {
+                                if client_buf.len() + d.len() <= RELAY_CLIENT_BUF_LIMIT {
+                                    client_buf.extend_from_slice(&d);
+                                } else {
+                                    // Buffer full — disable retry from here on.
+                                    buf_replay_possible = false;
+                                }
+                            }
+                            // Arm the first-byte deadline on the very first forward
+                            // (only once per proxy connection).
+                            if !deadline_armed {
+                                let dl = Instant::now()
+                                    + Duration::from_secs(RELAY_FIRST_BYTE_SECS);
+                                deadline_sleep.as_mut().reset(dl);
+                                deadline_armed = true;
+                            }
+                            if let Err(e) = proxy_w.write_all(&d).await {
+                                debug!("relay: proxy write error for {target}: {e}");
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            // proxy → smoltcp  (skip when proxy is already done)
-            n = proxy_r.read(&mut buf), if !proxy_done => {
-                match n {
-                    Ok(0) => {
-                        // Server closed its write side cleanly.  Signal the poll
-                        // loop to use close() (FIN) rather than abort() (RST) so
-                        // any data already in the smoltcp TX buffer reaches curl.
-                        debug!("relay: proxy→smoltcp EOF for {target}");
-                        clean_close.store(true, Ordering::Relaxed);
-                        proxy_done = true;
-                    }
-                    Err(e) => {
-                        warn!("relay: proxy read error for {target}: {e}");
-                        break;
-                    }
-                    Ok(n) => {
-                        debug!(
-                            "relay: proxy→client {} B for {target} [{:02x?}…]",
-                            n,
-                            &buf[..n.min(8)]
-                        );
-                        if smol_tx.send(buf[..n].to_vec()).await.is_err() {
-                            debug!("relay: smoltcp channel closed for {target}");
+
+                // proxy → smoltcp
+                n = proxy_r.read(&mut buf), if !proxy_done => {
+                    match n {
+                        Ok(0) => {
+                            debug!("relay: proxy→smoltcp EOF for {target}");
+                            clean_close.store(true, Ordering::Relaxed);
+                            proxy_done = true;
+                        }
+                        Err(e) => {
+                            warn!("relay: proxy read error for {target}: {e}");
                             break;
                         }
+                        Ok(n) => {
+                            debug!(
+                                "relay: proxy→client {} B for {target} [{:02x?}…]",
+                                n,
+                                &buf[..n.min(8)]
+                            );
+                            // Confirmed live: stop timing and clear replay buffer.
+                            proxy_responded = true;
+                            client_buf.clear();
+                            if smol_tx.send(buf[..n].to_vec()).await.is_err() {
+                                debug!("relay: smoltcp channel closed for {target}");
+                                break 'reconnect;
+                            }
+                        }
+                    }
+                }
+
+                // First-byte-from-proxy timeout: dead proxy detected.
+                // The guard keeps this arm disabled until we've actually sent
+                // data to the proxy and are waiting for a response.
+                _ = &mut deadline_sleep, if !proxy_responded && deadline_armed => {
+                    if relay_retries < RELAY_MAX_RETRIES && buf_replay_possible {
+                        relay_retries += 1;
+                        warn!(
+                            "relay: no response from proxy for {target} within \
+                             {RELAY_FIRST_BYTE_SECS}s (attempt {relay_retries}/\
+                             {RELAY_MAX_RETRIES}), retrying"
+                        );
+                        // Drop the current proxy stream and try a fresh one.
+                        continue 'reconnect;
+                    } else {
+                        warn!(
+                            "relay: giving up on {target} after {relay_retries} dead-proxy retries"
+                        );
+                        break 'reconnect;
                     }
                 }
             }
         }
+
+        // Inner loop exited normally (EOF or error) — do not reconnect.
+        break 'reconnect;
     }
+
     debug!("relay flow ended for {target}");
 }
 
@@ -653,5 +880,21 @@ fn extract_tcp_syn(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
     }
     let src = IpEndpoint::new(IpAddress::Ipv4(ipv4.src_addr()), tcp.src_port());
     let dst = IpEndpoint::new(IpAddress::Ipv4(ipv4.dst_addr()), tcp.dst_port());
+    Some((src, dst))
+}
+
+/// IPv6 counterpart of [`extract_tcp_syn`].  Handles plain TCP SYNs with no
+/// extension headers (what Linux emits for ordinary connections).
+fn extract_tcp_syn_v6(packet: &[u8]) -> Option<(IpEndpoint, IpEndpoint)> {
+    let ipv6 = Ipv6Packet::new_checked(packet).ok()?;
+    if ipv6.next_header() != IpProtocol::Tcp {
+        return None;
+    }
+    let tcp = TcpPacket::new_checked(ipv6.payload()).ok()?;
+    if !tcp.syn() || tcp.ack() {
+        return None;
+    }
+    let src = IpEndpoint::new(IpAddress::Ipv6(ipv6.src_addr()), tcp.src_port());
+    let dst = IpEndpoint::new(IpAddress::Ipv6(ipv6.dst_addr()), tcp.dst_port());
     Some((src, dst))
 }

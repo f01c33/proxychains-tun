@@ -1,4 +1,3 @@
-mod config;
 mod mount;
 mod netlink;
 mod user;
@@ -23,6 +22,7 @@ use proxychains_masq::{
     dns::DnsMap,
     tunnel::{ProxyChainTunnel, TunnelConfig},
 };
+use proxychains_tun::config;
 use sendfd::{RecvWithFd, SendWithFd};
 use smoltcp::phy::{Medium, TunTapInterface};
 use tracing::{debug, info};
@@ -36,6 +36,11 @@ const DNS_IP: Ipv4Addr = Ipv4Addr::new(169, 254, 42, 53);
 const TUN_CHILD_IP: &str = "10.99.0.1";
 const TUN_PARENT_IP: &str = "10.99.0.2";
 const TUN_PREFIX: u8 = 30;
+
+// ULA prefix for the IPv6 side of the TUN link.  Child = fd00::1, smoltcp
+// (parent) = fd00::2 (see `TUN_IPV6` in proxychains-masq/src/tunnel.rs).
+const TUN_CHILD_IPV6: &str = "fd00::1";
+const TUN_IPV6_PREFIX: u8 = 64;
 
 /// TUN/namespace-based transparent proxy — routes all traffic through a
 /// configurable SOCKS/HTTP proxy chain without `LD_PRELOAD`.
@@ -271,6 +276,15 @@ fn child_setup(
         .context("tun0 addr")?;
     netlink::set_up(tun_idx).context("tun0 up")?;
     netlink::set_default_gateway(tun_idx, AddressFamily::Inet).context("tun0 default gateway")?;
+
+    // IPv6 mirrors the parent side: tun0 gets fd00::1/64 plus a default v6
+    // route through the tunnel.  TUN devices are IFF_NOARP, so the kernel
+    // skips NDP and emits plain IPv6 packets into the tunnel; smoltcp
+    // (fd00::2/64, any_ip, default v6 route via itself) proxies every v6 flow.
+    netlink::add_address(tun_idx, TUN_CHILD_IPV6.parse().unwrap(), TUN_IPV6_PREFIX)
+        .context("tun0 ipv6 addr")?;
+    netlink::set_default_gateway(tun_idx, AddressFamily::Inet6)
+        .context("tun0 ipv6 default gateway")?;
 
     // 5. Redirect DNS: bind-mount our fake resolv.conf over the system one.
     mount::bind(resolv_path, std::path::Path::new("/etc/resolv.conf"))

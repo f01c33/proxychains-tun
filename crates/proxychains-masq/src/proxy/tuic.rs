@@ -136,11 +136,7 @@ fn parse_uuid(uuid_str: &str) -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
-fn build_quic_client_endpoint(
-    skip_verify: bool,
-    use_bbr: bool,
-    proxy_addr: SocketAddr,
-) -> Result<Endpoint> {
+fn build_quic_client_config(skip_verify: bool, use_bbr: bool) -> Result<ClientConfig> {
     let tls_config = if skip_verify {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -175,6 +171,15 @@ fn build_quic_client_endpoint(
         transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         client_config.transport_config(Arc::new(transport));
     }
+    Ok(client_config)
+}
+
+fn build_quic_client_endpoint(
+    skip_verify: bool,
+    use_bbr: bool,
+    proxy_addr: SocketAddr,
+) -> Result<Endpoint> {
+    let client_config = build_quic_client_config(skip_verify, use_bbr)?;
 
     let bind_addr: SocketAddr = if proxy_addr.is_ipv6() {
         SocketAddr::from(([0u16; 8], 0))
@@ -227,6 +232,48 @@ pub async fn connect(
         .get("congestion-controller")
         .map(|v| v == "bbr")
         .unwrap_or(false);
+    let endpoint = build_quic_client_endpoint(skip_verify, use_bbr, proxy_addr)?;
+    connect_with_endpoint(endpoint, proxy_addr, target, entry, tls_skip_verify).await
+}
+
+/// Connect to a TUIC proxy reached as an *inner* chain hop: the stream
+/// `stream` was already relayed by the preceding hop to the QUIC server's
+/// address, so the QUIC datagrams ride it (see [`super::quic_stream`])
+/// instead of opening a fresh local UDP socket (which would bypass the chain).
+pub async fn connect_over_stream(
+    stream: BoxStream,
+    target: &Target,
+    entry: &ProxyEntry,
+    tls_skip_verify: bool,
+) -> Result<BoxStream> {
+    let skip_verify = tls_skip_verify
+        || entry
+            .extra
+            .get("skip-verify")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+    let use_bbr = entry
+        .extra
+        .get("congestion-controller")
+        .map(|v| v == "bbr")
+        .unwrap_or(false);
+    let client_config = build_quic_client_config(skip_verify, use_bbr)?;
+    let (endpoint, peer) = super::quic_stream::endpoint_over_stream(client_config, stream).await?;
+    connect_with_endpoint(endpoint, peer, target, entry, tls_skip_verify).await
+}
+
+/// Shared TUIC v5 handshake: connect, authenticate, and open the CONNECT
+/// stream to `target`.  `server_addr` is the address the QUIC layer dials
+/// (the real proxy address, or the loopback bridge peer for stream-carried
+/// sessions).
+async fn connect_with_endpoint(
+    endpoint: Endpoint,
+    server_addr: SocketAddr,
+    target: &Target,
+    entry: &ProxyEntry,
+    tls_skip_verify: bool,
+) -> Result<BoxStream> {
+    let _ = tls_skip_verify; // endpoint config is built by the callers
     let sni_raw = entry.extra.get("sni").map(String::as_str).unwrap_or("");
     let sni = if sni_raw.is_empty() {
         entry.addr.as_str()
@@ -246,9 +293,8 @@ pub async fn connect(
     let uuid_bytes = parse_uuid(uuid_str)?;
     let token = compute_token(&uuid_bytes, password);
 
-    let endpoint = build_quic_client_endpoint(skip_verify, use_bbr, proxy_addr)?;
     let conn = endpoint
-        .connect(proxy_addr, sni)
+        .connect(server_addr, sni)
         .context("QUIC connect")?
         .await
         .context("QUIC handshake")?;

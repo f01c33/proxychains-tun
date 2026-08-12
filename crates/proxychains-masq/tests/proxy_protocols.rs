@@ -10,10 +10,10 @@ use std::{
 
 use helpers::{
     echo_server, encode_wg_key, generate_wg_keypair, http_connect_server, shadowsocks_server,
-    socks4_server, socks5_server, start_hysteria2_server, start_hysteria_server,
-    start_quic_echo_server, start_tuic_server, start_wg_echo_server, tls_connect_server,
-    trojan_server, vless_grpc_server, vless_server, vless_ws_server, vless_xhttp_server,
-    vmess_server,
+    socks4_server, socks5_server, start_hysteria2_server, start_hysteria_obfs_server,
+    start_hysteria_server, start_quic_echo_server, start_tuic_server, start_wg_echo_server,
+    tls_connect_server, trojan_server, vless_grpc_server, vless_server, vless_ws_server,
+    vless_xhttp_server, vmess_server,
 };
 use indexmap::IndexMap;
 use proxychains_masq::chain::{ProxyEntry, ProxyType};
@@ -642,6 +642,35 @@ async fn test_hysteria_connect() {
     let mut buf = [0u8; 3];
     stream.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"hy1");
+}
+
+// T-F03: Hysteria v1 with xplus obfs — full QUIC round trip through the
+// obfs socket (both sides obfuscate, so handshake and payload datagrams are
+// XOR-transformed on the wire and restored in flight).
+#[tokio::test]
+async fn test_hysteria_connect_obfs_xplus() {
+    let (echo_port, _) = echo_server().await;
+    let proxy_addr = start_hysteria_obfs_server("myuuid", "obfs-secret").await;
+    let entry = ProxyEntry {
+        proxy_type: ProxyType::Hysteria,
+        username: Some("myuuid".into()),
+        addr: proxy_addr.ip().to_string(),
+        port: proxy_addr.port(),
+        password: None,
+        extra: indexmap::indexmap! {
+            "skip-verify".into() => "true".into(),
+            "obfs".into() => "xplus".into(),
+            "obfs-password".into() => "obfs-secret".into(),
+        },
+    };
+    let target = Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port);
+    let mut stream = hysteria::connect(proxy_addr, &target, &entry, true)
+        .await
+        .unwrap();
+    stream.write_all(b"hy1-obfs").await.unwrap();
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"hy1-obfs");
 }
 
 // ─── Hysteria2 (QUIC + HTTP/3) ────────────────────────────────────────────────

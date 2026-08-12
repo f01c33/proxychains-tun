@@ -428,3 +428,219 @@ async fn test_chain_hostname_target() {
     assert_eq!(&buf, b"host");
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+// ─── QUIC hops at any position ───────────────────────────────────────────────
+// The no-bypass contract: an inner QUIC hop must ride the stream the previous
+// hop relayed to the QUIC server's address (loopback UDP bridge, framed
+// datagrams).  It must NEVER open a fresh local UDP socket — that would
+// bypass every preceding hop.  These tests assert both the working path (a
+// framing-capable server behind a relayed stream) and the loud failure
+// against a UDP-only server (the old code silently bypassed).
+
+fn hy2_proxy(port: u16, password: &str) -> ProxyEntry {
+    ProxyEntry {
+        proxy_type: ProxyType::Hysteria2,
+        addr: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        username: Some(password.into()),
+        password: None,
+        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+    }
+}
+
+fn hy1_proxy(port: u16, auth: &str) -> ProxyEntry {
+    ProxyEntry {
+        proxy_type: ProxyType::Hysteria,
+        addr: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        username: Some(auth.into()),
+        password: None,
+        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+    }
+}
+
+fn tuic_proxy(port: u16, uuid: &str, password: &str) -> ProxyEntry {
+    ProxyEntry {
+        proxy_type: ProxyType::Tuic,
+        addr: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        username: Some(uuid.into()),
+        password: Some(password.into()),
+        extra: indexmap::indexmap! { "skip-verify".into() => "true".into() },
+    }
+}
+
+fn wg_proxy(port: u16) -> ProxyEntry {
+    ProxyEntry {
+        proxy_type: ProxyType::WireGuard,
+        addr: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        username: Some("dummy-private-key".into()),
+        password: None,
+        extra: indexmap::indexmap! { "public-key".into() => "dummy-public-key".into() },
+    }
+}
+
+async fn strict_engine(proxies: Vec<ProxyEntry>) -> ChainEngine {
+    ChainEngine::new(ChainConfig {
+        proxies,
+        chain_type: ChainType::Strict,
+        ..Default::default()
+    })
+}
+
+async fn echo_roundtrip(engine: &ChainEngine, echo_port: u16, tag: &[u8]) {
+    let mut stream = engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port))
+        .await
+        .expect("chain connect");
+    stream.write_all(tag).await.unwrap();
+    let mut buf = vec![0u8; tag.len()];
+    stream.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, tag, "echo roundtrip through chain");
+}
+
+// Inner Hysteria2 hop: socks5 relay -> framed hy2 server -> echo target.
+// Success through a TCP-only framed server is itself the no-bypass proof:
+// the old code dialed the server's UDP port (nothing there) and failed.
+#[tokio::test]
+async fn test_inner_hysteria2_hop_connects_through_previous_hop() {
+    let (echo_port, _) = echo_server().await;
+    let hy2_port = helpers::start_hysteria2_server_framed("hy2pw").await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+
+    let engine = strict_engine(vec![proxy_a, hy2_proxy(hy2_port, "hy2pw")]).await;
+    echo_roundtrip(&engine, echo_port, b"hy2-inner").await;
+    assert_eq!(
+        a_hits.load(Ordering::SeqCst),
+        1,
+        "socks5 first hop must be used"
+    );
+}
+
+// Regression: an inner QUIC hop against a UDP-only server must FAIL loudly,
+// never silently dial it from the local machine (the bypass leak).
+#[tokio::test]
+async fn test_inner_hysteria2_hop_fails_against_udp_only_server() {
+    let (echo_port, _) = echo_server().await;
+    let hy2_addr = helpers::start_hysteria2_server("hy2pw").await; // UDP only
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+
+    let engine = strict_engine(vec![proxy_a, hy2_proxy(hy2_addr.port(), "hy2pw")]).await;
+    let result = engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port))
+        .await;
+    assert!(
+        result.is_err(),
+        "inner QUIC hop against a UDP-only server must fail (no bypass)"
+    );
+}
+
+// Inner Hysteria v1 hop (plain and xplus-obfuscated), both over the framed
+// stream transport.
+#[tokio::test]
+async fn test_inner_hysteria1_hop_over_framing() {
+    let (echo_port, _) = echo_server().await;
+    let hy1_port = helpers::start_hysteria_server_framed("myuuid").await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+    let engine = strict_engine(vec![proxy_a, hy1_proxy(hy1_port, "myuuid")]).await;
+    echo_roundtrip(&engine, echo_port, b"hy1-inner").await;
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_inner_hysteria1_obfs_hop_over_framing() {
+    let (echo_port, _) = echo_server().await;
+    let hy1_port = helpers::start_hysteria_obfs_server_framed("myuuid", "obfs-secret").await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+
+    let mut entry = hy1_proxy(hy1_port, "myuuid");
+    entry.extra.insert("obfs".into(), "xplus".into());
+    entry
+        .extra
+        .insert("obfs-password".into(), "obfs-secret".into());
+    let engine = strict_engine(vec![proxy_a, entry]).await;
+    echo_roundtrip(&engine, echo_port, b"hy1-obfs").await;
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+}
+
+// Inner TUIC hop over the framed stream transport.
+#[tokio::test]
+async fn test_inner_tuic_hop_over_framing() {
+    let (echo_port, _) = echo_server().await;
+    let tuic_port =
+        helpers::start_tuic_server_framed("550e8400-e29b-41d4-a716-446655440000", "tuicpw").await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await;
+
+    let engine = strict_engine(vec![
+        proxy_a,
+        tuic_proxy(tuic_port, "550e8400-e29b-41d4-a716-446655440000", "tuicpw"),
+    ])
+    .await;
+    echo_roundtrip(&engine, echo_port, b"tuic-inner").await;
+    assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+}
+
+// Three hops with the QUIC hop in the MIDDLE: ss -> hy2(framed) -> socks5.
+#[tokio::test]
+async fn test_quic_middle_hop_three_hop_chain() {
+    let (echo_port, _) = echo_server().await;
+    let hy2_port = helpers::start_hysteria2_server_framed("midpw").await;
+    let ss_port =
+        helpers::shadowsocks_server("aes-128-gcm", "sspass", Arc::new(AtomicU32::new(0))).await;
+    let ss_entry = ProxyEntry {
+        proxy_type: ProxyType::ShadowSocks,
+        addr: Ipv4Addr::LOCALHOST.to_string(),
+        port: ss_port,
+        username: Some("aes-128-gcm".into()),
+        password: Some("sspass".into()),
+        extra: IndexMap::new(),
+    };
+    let c_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_c) = make_proxy(c_hits.clone()).await;
+
+    let engine = strict_engine(vec![ss_entry, hy2_proxy(hy2_port, "midpw"), proxy_c]).await;
+    echo_roundtrip(&engine, echo_port, b"mid-hy2").await;
+    assert_eq!(c_hits.load(Ordering::SeqCst), 1, "last hop must be used");
+}
+
+// QUIC as hop 0 keeps its direct UDP path (self-routed): hy2 -> socks5.
+#[tokio::test]
+async fn test_quic_first_hop_keeps_direct_udp_path() {
+    let (echo_port, _) = echo_server().await;
+    let hy2_addr = helpers::start_hysteria2_server("firstpw").await; // UDP
+    let b_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_b) = make_proxy(b_hits.clone()).await;
+
+    let engine = strict_engine(vec![hy2_proxy(hy2_addr.port(), "firstpw"), proxy_b]).await;
+    echo_roundtrip(&engine, echo_port, b"hy2-first").await;
+    assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+}
+
+// WireGuard is an IP tunnel over raw UDP, not QUIC: as an inner hop it is
+// rejected up front instead of silently bypassing the chain.
+#[tokio::test]
+async fn test_inner_wireguard_hop_rejected() {
+    let (echo_port, _) = echo_server().await;
+    let a_hits = Arc::new(AtomicU32::new(0));
+    let (_, proxy_a) = make_proxy(a_hits.clone()).await; // reachable TCP target
+
+    let engine = strict_engine(vec![proxy_a, wg_proxy(19997)]).await;
+    let err = match engine
+        .connect(Target::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST), echo_port))
+        .await
+    {
+        Ok(_) => panic!("inner wireguard must be rejected"),
+        Err(e) => e,
+    };
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("first hop"),
+        "expected first-hop-only error, got: {msg}"
+    );
+}

@@ -407,12 +407,36 @@ fn nonce_from_u16(n: u16) -> [u8; 12] {
 /// (the header phase in [`connect`] consumes nonces 0 and 1, so the data phase
 /// starts at nonce 2).
 ///
-/// On the RX side the server's random salt is read lazily from the first bytes
-/// of the inner stream; the RX subkey is derived once that salt is available.
+/// The RX direction uses the *same* session subkey: the Shadowsocks AEAD spec
+/// (SIP004) has the server reply with the subkey derived from the client's salt
+/// and a nonce counter that starts at 0 — no salt of its own.  (Only the legacy
+/// stream ciphers carry a server IV.)
+/// RX state for the Shadowsocks AEAD stream.
+///
+/// Real servers differ in how they key their replies:
+/// - **Saltless** (libev / python-shadowsocks / SIP004-strict): the server reuses
+///   the session subkey derived from the *client's* salt, nonces starting at 0.
+/// - **Salted** (shadowsocks-rust, Go implementations): the server sends its own
+///   `key_len`-byte salt first, then AEAD chunks keyed with
+///   `HKDF(master_key, server_salt, "ss-subkey")`, nonces starting at 0.
+///
+/// The first reply is therefore probed: we attempt to decrypt the first 18 bytes
+/// with the session subkey (nonce 0). A tag failure means the peer sent a salt.
+enum SsRxState {
+    AwaitingReply {
+        master_key: Vec<u8>,
+        key_len: usize,
+        session_subkey: Vec<u8>,
+    },
+    Established {
+        rx_subkey: Vec<u8>,
+        rx_nonce: u16,
+    },
+}
+
 struct SsAeadStream {
     inner: BoxStream,
     cipher: Cipher,
-    key_len: usize,
 
     // ── TX ────────────────────────────────────────────────────────────────
     tx_subkey: Vec<u8>,
@@ -422,13 +446,7 @@ struct SsAeadStream {
     tx_offset: usize,
 
     // ── RX ────────────────────────────────────────────────────────────────
-    /// Master key retained until the server salt has been received.
-    rx_master_key: Vec<u8>,
-    /// How many server-salt bytes are still needed (counts down from key_len to 0).
-    rx_salt_needed: usize,
-    rx_subkey: Vec<u8>,
-    /// Next nonce counter for length decryption.
-    rx_nonce: u16,
+    rx_state: SsRxState,
     /// Raw bytes buffered from the inner stream, not yet parsed into chunks.
     rx_buf: BytesMut,
     /// Decrypted plaintext ready to be served to callers.
@@ -440,22 +458,22 @@ impl SsAeadStream {
     fn new(
         inner: BoxStream,
         cipher: Cipher,
-        key_len: usize,
-        tx_subkey: Vec<u8>,
+        subkey: Vec<u8>,
         master_key: Vec<u8>,
+        key_len: usize,
     ) -> Self {
         SsAeadStream {
             inner,
             cipher,
-            key_len,
-            tx_subkey,
+            tx_subkey: subkey.clone(),
             tx_nonce: 2, // nonces 0 and 1 used by the header in connect()
             tx_pending: Vec::new(),
             tx_offset: 0,
-            rx_master_key: master_key,
-            rx_salt_needed: key_len,
-            rx_subkey: Vec::new(),
-            rx_nonce: 0,
+            rx_state: SsRxState::AwaitingReply {
+                master_key,
+                key_len,
+                session_subkey: subkey,
+            },
             rx_buf: BytesMut::new(),
             rx_plain: Vec::new(),
             rx_plain_off: 0,
@@ -484,54 +502,78 @@ impl AsyncRead for SsAeadStream {
                 return Poll::Ready(Ok(()));
             }
 
-            // 2. If we still need the server salt, consume it from rx_buf.
-            if this.rx_salt_needed > 0 {
-                let available = this.rx_buf.len().min(this.rx_salt_needed);
-                if available == 0 {
-                    // Pull more from inner below.
-                } else {
-                    let salt_chunk = this.rx_buf.split_to(available);
-                    // Accumulate salt bytes temporarily in rx_subkey (used as scratch).
-                    this.rx_subkey.extend_from_slice(&salt_chunk);
-                    this.rx_salt_needed -= available;
-                    if this.rx_salt_needed == 0 {
-                        // Full salt received — derive the RX subkey.
-                        let salt = std::mem::take(&mut this.rx_subkey);
-                        this.rx_subkey = hkdf_derive(&this.rx_master_key, &salt, this.key_len);
-                        this.rx_master_key.clear();
+            // 2. Decode the server's reply. The framing is negotiated once on the
+            //    first reply (see `SsRxState`): some servers send a salt, some don't.
+            let len_ct_size = 2 + SS_AEAD_TAG_LEN;
+            let mut progressed = false;
+            match &mut this.rx_state {
+                SsRxState::AwaitingReply {
+                    master_key,
+                    key_len,
+                    session_subkey,
+                } => {
+                    if this.rx_buf.len() >= len_ct_size {
+                        // Saltless server? First 18 bytes must decrypt under the
+                        // session subkey with nonce 0 (a random salt would fail the
+                        // tag check with overwhelming probability).
+                        let saltless = aead_decrypt(
+                            this.cipher,
+                            session_subkey,
+                            &nonce_from_u16(0),
+                            &this.rx_buf[..len_ct_size],
+                        )
+                        .is_ok();
+                        if saltless {
+                            this.rx_state = SsRxState::Established {
+                                rx_subkey: std::mem::take(session_subkey),
+                                rx_nonce: 0,
+                            };
+                            progressed = true;
+                        } else if this.rx_buf.len() >= *key_len {
+                            // Salted server: consume the salt, derive the RX subkey.
+                            let salt = this.rx_buf.split_to(*key_len).to_vec();
+                            let rx_subkey = hkdf_derive(master_key, &salt, *key_len);
+                            this.rx_state = SsRxState::Established {
+                                rx_subkey,
+                                rx_nonce: 0,
+                            };
+                            progressed = true;
+                        }
                     }
-                    continue;
                 }
-            } else {
-                // 3. Try to decode an AEAD chunk from rx_buf.
-                let len_ct_size = 2 + SS_AEAD_TAG_LEN;
-                if this.rx_buf.len() >= len_ct_size {
-                    let len_nonce = nonce_from_u16(this.rx_nonce);
-                    let len_pt = aead_decrypt(
-                        this.cipher,
-                        &this.rx_subkey,
-                        &len_nonce,
-                        &this.rx_buf[..len_ct_size],
-                    )
-                    .map_err(|e| io::Error::other(format!("ss-aead rx len: {e}")))?;
-                    let data_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
-                    let total = len_ct_size + data_len + SS_AEAD_TAG_LEN;
-                    if this.rx_buf.len() >= total {
-                        let data_nonce = nonce_from_u16(this.rx_nonce.wrapping_add(1));
-                        let _ = this.rx_buf.split_to(len_ct_size);
-                        let data_ct = this.rx_buf.split_to(data_len + SS_AEAD_TAG_LEN);
-                        let plain =
-                            aead_decrypt(this.cipher, &this.rx_subkey, &data_nonce, &data_ct)
+                SsRxState::Established {
+                    rx_subkey,
+                    rx_nonce,
+                } => {
+                    if this.rx_buf.len() >= len_ct_size {
+                        let len_pt = aead_decrypt(
+                            this.cipher,
+                            rx_subkey,
+                            &nonce_from_u16(*rx_nonce),
+                            &this.rx_buf[..len_ct_size],
+                        )
+                        .map_err(|e| io::Error::other(format!("ss-aead rx len: {e}")))?;
+                        let data_len = u16::from_be_bytes([len_pt[0], len_pt[1]]) as usize;
+                        let total = len_ct_size + data_len + SS_AEAD_TAG_LEN;
+                        if this.rx_buf.len() >= total {
+                            let data_nonce = nonce_from_u16(rx_nonce.wrapping_add(1));
+                            let _ = this.rx_buf.split_to(len_ct_size);
+                            let data_ct = this.rx_buf.split_to(data_len + SS_AEAD_TAG_LEN);
+                            let plain = aead_decrypt(this.cipher, rx_subkey, &data_nonce, &data_ct)
                                 .map_err(|e| io::Error::other(format!("ss-aead rx data: {e}")))?;
-                        this.rx_nonce = this.rx_nonce.wrapping_add(2);
-                        this.rx_plain = plain;
-                        this.rx_plain_off = 0;
-                        continue;
+                            *rx_nonce = rx_nonce.wrapping_add(2);
+                            this.rx_plain = plain;
+                            this.rx_plain_off = 0;
+                            progressed = true;
+                        }
                     }
                 }
             }
+            if progressed {
+                continue;
+            }
 
-            // 4. Pull more bytes from the inner stream.
+            // 3. Pull more bytes from the inner stream.
             let mut tmp = [0u8; 8192];
             let mut tmp_buf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut this.inner).poll_read(cx, &mut tmp_buf) {
@@ -676,7 +718,10 @@ pub fn evp_bytes_to_key(password: &[u8], key_len: usize) -> Vec<u8> {
 pub fn hkdf_derive(master_key: &[u8], salt: &[u8], output_len: usize) -> Vec<u8> {
     let hk = Hkdf::<Sha1>::new(Some(salt), master_key);
     let mut okm = vec![0u8; output_len];
-    hk.expand(b"shadowsocks", &mut okm).expect("hkdf expand");
+    // SIP004: the HKDF info string is bound to "ss-subkey"; implementations
+    // (shadowsocks-libev aead.c, shadowsocks-rust, …) derive the per-session
+    // subkey as HKDF-SHA1(master_key, salt, info="ss-subkey").
+    hk.expand(b"ss-subkey", &mut okm).expect("hkdf expand");
     okm
 }
 
@@ -991,9 +1036,11 @@ pub async fn connect(
         .context("shadowsocks: send address header")?;
     stream.flush().await.context("shadowsocks: flush")?;
 
-    // Wrap stream: relay data must also be AEAD-chunked (nonces 0,1 used by header above).
+    // Wrap stream: relay data must also be AEAD-chunked (nonces 0,1 used by header
+    // above). The server's reply framing (reused session subkey vs a fresh server
+    // salt) is negotiated lazily on the first read — see `SsRxState`.
     Ok(Box::new(SsAeadStream::new(
-        stream, cipher, key_len, subkey, master_key,
+        stream, cipher, subkey, master_key, key_len,
     )))
 }
 

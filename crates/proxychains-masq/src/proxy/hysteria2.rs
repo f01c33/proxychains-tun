@@ -1,26 +1,21 @@
-//! Hysteria2 protocol: HTTP/3 CONNECT over QUIC.
+//! Hysteria2 protocol: HTTP/3 over QUIC (two-step handshake).
 //!
-//! Hysteria2 uses QUIC with HTTP/3 CONNECT semantics.  Per RFC 9114, the
-//! client must open a control stream and send a SETTINGS frame before issuing
-//! any request.  The CONNECT request is sent as a QPACK-encoded HEADERS frame
-//! on a bidirectional stream; after a 200 response the stream is a transparent
-//! TCP tunnel.
+//! Hysteria2 uses QUIC with HTTP/3 semantics.  Per PROTOCOL.md each connection
+//! must first authenticate via an HTTP/3 `POST /auth` (host `hysteria`); the
+//! server answers `:status: 233` on success.  Proxy requests then go out on
+//! fresh bidirectional streams as a TCPRequest message
+//! (`[varint 0x401][addr][padding]`) and the server replies with a raw
+//! TCPResponse status byte before forwarding data.
 
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{bail, Context, Result};
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::Bytes;
 use quinn::{ClientConfig, Endpoint};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::chain::ProxyEntry;
 use crate::proxy::{BoxStream, Target};
@@ -67,204 +62,9 @@ impl ServerCertVerifier for SkipCertVerify {
     }
 }
 
-// ─── QUIC stream adapter with HTTP/3 DATA framing ────────────────────────────
-
-/// Wraps a QUIC bidirectional stream for HTTP/3 CONNECT tunnelling.
-///
-/// After a 200 response to an HTTP/3 CONNECT request, payload bytes are
-/// exchanged as HTTP/3 DATA frames (RFC 9114 §4.4):
-/// `[type=0x00 varint][length varint][payload bytes]`.
-///
-/// This type transparently adds DATA-frame headers on the write path and
-/// strips them on the read path, presenting a plain byte-stream interface.
-///
-/// Holds `_ctrl`, `_conn`, and `_endpoint` to keep the QUIC connection alive:
-/// - `_ctrl`: dropping a `SendStream` sends RESET_STREAM → H3_CLOSED_CRITICAL_STREAM
-/// - `_conn`: keeps the QUIC connection's refcount > 0
-/// - `_endpoint`: keeps the UDP socket open
-struct Http3DataStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    _ctrl: quinn::SendStream,
-    _conn: quinn::Connection,
-    _endpoint: quinn::Endpoint,
-    /// Bytes buffered from the receive stream, waiting to be frame-parsed.
-    read_buf: BytesMut,
-    /// Payload bytes remaining in the current DATA frame (0 = need new header).
-    data_remaining: u64,
-    /// Bytes remaining to discard in the current non-DATA frame.
-    skip_remaining: u64,
-    /// In-progress write frame (header + data encoded together); written to
-    /// completion before a new `poll_write` payload is accepted.
-    write_frame: Option<(Bytes, usize)>,
-}
-
-/// Parse an HTTP/3 variable-length integer from the front of a byte slice.
-///
-/// Returns `(value, bytes_consumed)`, or `None` if the slice is too short.
-fn parse_h3_varint(buf: &[u8]) -> Option<(u64, usize)> {
-    let first = *buf.first()?;
-    let prefix = first >> 6;
-    let need = 1usize << prefix;
-    if buf.len() < need {
-        return None;
-    }
-    let val = match prefix {
-        0 => (first & 0x3f) as u64,
-        1 => (((first & 0x3f) as u64) << 8) | buf[1] as u64,
-        2 => {
-            (((first & 0x3f) as u64) << 24)
-                | ((buf[1] as u64) << 16)
-                | ((buf[2] as u64) << 8)
-                | buf[3] as u64
-        }
-        _ => {
-            (((first & 0x3f) as u64) << 56)
-                | ((buf[1] as u64) << 48)
-                | ((buf[2] as u64) << 40)
-                | ((buf[3] as u64) << 32)
-                | ((buf[4] as u64) << 24)
-                | ((buf[5] as u64) << 16)
-                | ((buf[6] as u64) << 8)
-                | buf[7] as u64
-        }
-    };
-    Some((val, need))
-}
-
-/// Encode an HTTP/3 DATA frame header: `[type=0x00][length varint]`.
-fn h3_data_frame_header(data_len: u64) -> Vec<u8> {
-    let mut h = encode_h3_varint(0x00);
-    h.extend(encode_h3_varint(data_len));
-    h
-}
-
-impl AsyncRead for Http3DataStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let this = self.get_mut();
-        loop {
-            // Discard bytes belonging to a non-DATA frame.
-            if this.skip_remaining > 0 {
-                let n = (this.skip_remaining as usize).min(this.read_buf.len());
-                if n > 0 {
-                    this.read_buf.advance(n);
-                    this.skip_remaining -= n as u64;
-                    continue;
-                }
-                // Need more bytes to finish skipping — fall through to read.
-            }
-
-            // Serve payload bytes from the current DATA frame.
-            if this.data_remaining > 0 && !this.read_buf.is_empty() {
-                let n = (this.data_remaining as usize)
-                    .min(this.read_buf.len())
-                    .min(buf.remaining());
-                buf.put_slice(&this.read_buf[..n]);
-                this.read_buf.advance(n);
-                this.data_remaining -= n as u64;
-                return Poll::Ready(Ok(()));
-            }
-
-            // Parse the next frame header when no frame is active.
-            if this.data_remaining == 0 && this.skip_remaining == 0 {
-                if let Some((frame_type, t_sz)) = parse_h3_varint(&this.read_buf) {
-                    if let Some((frame_len, l_sz)) = parse_h3_varint(&this.read_buf[t_sz..]) {
-                        this.read_buf.advance(t_sz + l_sz);
-                        if frame_type == 0x00 {
-                            this.data_remaining = frame_len;
-                        } else {
-                            // HEADERS, GOAWAY, padding, etc. — skip the payload.
-                            this.skip_remaining = frame_len;
-                        }
-                        continue;
-                    }
-                }
-                // Not enough buffered bytes to parse a complete frame header.
-            }
-
-            // Pull more bytes from the QUIC receive stream.
-            let mut tmp = [0u8; 8192];
-            let mut tmp_buf = ReadBuf::new(&mut tmp);
-            match Pin::new(&mut this.recv).poll_read(cx, &mut tmp_buf) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    let filled = tmp_buf.filled();
-                    if filled.is_empty() {
-                        return Poll::Ready(Ok(())); // EOF
-                    }
-                    this.read_buf.extend_from_slice(filled);
-                }
-            }
-        }
-    }
-}
-
-impl AsyncWrite for Http3DataStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        let this = self.get_mut();
-
-        // Encode a new DATA frame if no write is already in flight.
-        // On retry (after Pending), `write_frame` is still `Some`, so we skip
-        // re-encoding and continue flushing the same frame.
-        if this.write_frame.is_none() {
-            let header = h3_data_frame_header(buf.len() as u64);
-            let mut frame = BytesMut::with_capacity(header.len() + buf.len());
-            frame.extend_from_slice(&header);
-            frame.extend_from_slice(buf);
-            this.write_frame = Some((frame.freeze(), 0));
-        }
-
-        // Drive the encoded frame to full transmission.
-        let (frame, offset) = this.write_frame.as_mut().unwrap();
-        while *offset < frame.len() {
-            match <quinn::SendStream as AsyncWrite>::poll_write(
-                Pin::new(&mut this.send),
-                cx,
-                &frame[*offset..],
-            ) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::WriteZero,
-                        "QUIC send returned 0",
-                    )));
-                }
-                Poll::Ready(Ok(n)) => *offset += n,
-                Poll::Ready(Err(e)) => {
-                    this.write_frame = None;
-                    return Poll::Ready(Err(e));
-                }
-                Poll::Pending => return Poll::Pending,
-            }
-        }
-
-        this.write_frame = None;
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        <quinn::SendStream as AsyncWrite>::poll_flush(Pin::new(&mut self.send), cx)
-    }
-
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        <quinn::SendStream as AsyncWrite>::poll_shutdown(Pin::new(&mut self.send), cx)
-    }
-}
-
 // ─── QUIC client endpoint ─────────────────────────────────────────────────────
 
-fn build_quic_client_endpoint(skip_verify: bool, proxy_addr: SocketAddr) -> Result<Endpoint> {
+fn build_quic_client_config(skip_verify: bool) -> Result<ClientConfig> {
     let mut tls_config = if skip_verify {
         rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -295,7 +95,11 @@ fn build_quic_client_endpoint(skip_verify: bool, proxy_addr: SocketAddr) -> Resu
 
     let quic_config = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
         .context("QUIC client config")?;
-    let client_config = ClientConfig::new(Arc::new(quic_config));
+    Ok(ClientConfig::new(Arc::new(quic_config)))
+}
+
+fn build_quic_client_endpoint(skip_verify: bool, proxy_addr: SocketAddr) -> Result<Endpoint> {
+    let client_config = build_quic_client_config(skip_verify)?;
 
     let bind_addr: SocketAddr = if proxy_addr.is_ipv6() {
         SocketAddr::from(([0u16; 8], 0))
@@ -362,24 +166,35 @@ fn encode_h3_varint(n: u64) -> Vec<u8> {
     }
 }
 
-fn build_connect_frame(authority: &str, proxy_auth: Option<&str>) -> Bytes {
+/// Build the HTTP/3 HEADERS frame for the authentication request
+/// (`POST /auth`, `Host: hysteria`) — the mandatory first exchange with a
+/// Hysteria2 server (PROTOCOL.md §Authentication).
+fn build_auth_frame(auth: &str) -> Bytes {
     // QPACK field section: [RIC=0x00][delta_base=0x00][field lines...]
     let mut qpack = vec![0x00, 0x00];
-    // Use static table indexed field line for :method: CONNECT (static index 15).
-    // Indexed field line with T=1 (static): 0b11xxxxxx | index
-    qpack.push(0xC0 | 15u8); // 0xCF = :method: CONNECT
-    qpack.extend(encode_literal_header(b":authority", authority.as_bytes()));
-    if let Some(auth) = proxy_auth {
-        qpack.extend(encode_literal_header(
-            b"proxy-authorization",
-            auth.as_bytes(),
-        ));
-    }
+    // Indexed static field lines (RFC 9204 Appendix A):
+    //   index 20 = :method: POST, index 23 = :scheme: https
+    qpack.push(0xC0 | 20u8);
+    qpack.push(0xC0 | 23u8);
+    qpack.extend(encode_literal_header(b":path", b"/auth"));
+    qpack.extend(encode_literal_header(b":authority", b"hysteria"));
+    qpack.extend(encode_literal_header(b"hysteria-auth", auth.as_bytes()));
+    qpack.extend(encode_literal_header(b"hysteria-cc-rx", b"0"));
     // Wrap in HTTP/3 HEADERS frame (type 0x01).
     let mut frame = encode_h3_varint(0x01);
     frame.extend(encode_h3_varint(qpack.len() as u64));
     frame.extend(qpack);
     Bytes::from(frame)
+}
+
+/// Build the Hysteria2 TCPRequest message (PROTOCOL.md §Proxy Requests/TCP):
+/// `[varint 0x401][varint addr_len][addr string][varint pad_len][pad]`.
+fn build_tcp_request_frame(authority: &str) -> Bytes {
+    let mut f = encode_h3_varint(0x401);
+    f.extend(encode_h3_varint(authority.len() as u64));
+    f.extend_from_slice(authority.as_bytes());
+    f.extend(encode_h3_varint(0)); // no padding
+    Bytes::from(f)
 }
 
 /// Read an HTTP/3 variable-length integer from a QUIC receive stream.
@@ -423,59 +238,487 @@ async fn read_h3_varint(stream: &mut quinn::RecvStream) -> Result<u64> {
     }
 }
 
-/// Decode the HTTP status code from a QPACK-encoded field section.
-///
-/// Recognises the indexed static field lines used by quic-go's QPACK encoder
-/// (`0b11xx_xxxx | index`) for the common status codes in the static table,
-/// and falls back to scanning for a literal `":status"` field.
-fn decode_qpack_status(payload: &[u8]) -> Option<u16> {
-    if payload.len() < 3 {
-        return None;
+/// Huffman code table (RFC 7541 Appendix B): `(num-bits, bits)` per symbol,
+/// index 256 is EOS.  Generated verbatim from the h2 crate's table
+/// (canonical values, Apache-2.0); codes fit in 30 bits.
+#[rustfmt::skip]
+const HUFFMAN_ENCODE: [(u8, u32); 257] = [
+    (13, 0x1FF8,),
+    (23, 0x007FFFD8,),
+    (28, 0x0FFFFFE2,),
+    (28, 0x0FFFFFE3,),
+    (28, 0x0FFFFFE4,),
+    (28, 0x0FFFFFE5,),
+    (28, 0x0FFFFFE6,),
+    (28, 0x0FFFFFE7,),
+    (28, 0x0FFFFFE8,),
+    (24, 0x00FFFFEA,),
+    (30, 0x3FFFFFFC,),
+    (28, 0x0FFFFFE9,),
+    (28, 0x0FFFFFEA,),
+    (30, 0x3FFFFFFD,),
+    (28, 0x0FFFFFEB,),
+    (28, 0x0FFFFFEC,),
+    (28, 0x0FFFFFED,),
+    (28, 0x0FFFFFEE,),
+    (28, 0x0FFFFFEF,),
+    (28, 0x0FFFFFF0,),
+    (28, 0x0FFFFFF1,),
+    (28, 0x0FFFFFF2,),
+    (30, 0x3FFFFFFE,),
+    (28, 0x0FFFFFF3,),
+    (28, 0x0FFFFFF4,),
+    (28, 0x0FFFFFF5,),
+    (28, 0x0FFFFFF6,),
+    (28, 0x0FFFFFF7,),
+    (28, 0x0FFFFFF8,),
+    (28, 0x0FFFFFF9,),
+    (28, 0x0FFFFFFA,),
+    (28, 0x0FFFFFFB,),
+    (6, 0x14,),
+    (10, 0x3F8,),
+    (10, 0x3F9,),
+    (12, 0xFFA,),
+    (13, 0x1FF9,),
+    (6, 0x15,),
+    (8, 0xF8,),
+    (11, 0x7FA,),
+    (10, 0x3FA,),
+    (10, 0x3FB,),
+    (8, 0xF9,),
+    (11, 0x7FB,),
+    (8, 0xFA,),
+    (6, 0x16,),
+    (6, 0x17,),
+    (6, 0x18,),
+    (5, 0x0,),
+    (5, 0x1,),
+    (5, 0x2,),
+    (6, 0x19,),
+    (6, 0x1A,),
+    (6, 0x1B,),
+    (6, 0x1C,),
+    (6, 0x1D,),
+    (6, 0x1E,),
+    (6, 0x1F,),
+    (7, 0x5C,),
+    (8, 0xFB,),
+    (15, 0x7FFC,),
+    (6, 0x20,),
+    (12, 0xFFB,),
+    (10, 0x3FC,),
+    (13, 0x1FFA,),
+    (6, 0x21,),
+    (7, 0x5D,),
+    (7, 0x5E,),
+    (7, 0x5F,),
+    (7, 0x60,),
+    (7, 0x61,),
+    (7, 0x62,),
+    (7, 0x63,),
+    (7, 0x64,),
+    (7, 0x65,),
+    (7, 0x66,),
+    (7, 0x67,),
+    (7, 0x68,),
+    (7, 0x69,),
+    (7, 0x6A,),
+    (7, 0x6B,),
+    (7, 0x6C,),
+    (7, 0x6D,),
+    (7, 0x6E,),
+    (7, 0x6F,),
+    (7, 0x70,),
+    (7, 0x71,),
+    (7, 0x72,),
+    (8, 0xFC,),
+    (7, 0x73,),
+    (8, 0xFD,),
+    (13, 0x1FFB,),
+    (19, 0x7FFF0,),
+    (13, 0x1FFC,),
+    (14, 0x3FFC,),
+    (6, 0x22,),
+    (15, 0x7FFD,),
+    (5, 0x3,),
+    (6, 0x23,),
+    (5, 0x4,),
+    (6, 0x24,),
+    (5, 0x5,),
+    (6, 0x25,),
+    (6, 0x26,),
+    (6, 0x27,),
+    (5, 0x6,),
+    (7, 0x74,),
+    (7, 0x75,),
+    (6, 0x28,),
+    (6, 0x29,),
+    (6, 0x2A,),
+    (5, 0x7,),
+    (6, 0x2B,),
+    (7, 0x76,),
+    (6, 0x2C,),
+    (5, 0x8,),
+    (5, 0x9,),
+    (6, 0x2D,),
+    (7, 0x77,),
+    (7, 0x78,),
+    (7, 0x79,),
+    (7, 0x7A,),
+    (7, 0x7B,),
+    (15, 0x7FFE,),
+    (11, 0x7FC,),
+    (14, 0x3FFD,),
+    (13, 0x1FFD,),
+    (28, 0x0FFFFFFC,),
+    (20, 0xFFFE6,),
+    (22, 0x003FFFD2,),
+    (20, 0xFFFE7,),
+    (20, 0xFFFE8,),
+    (22, 0x003FFFD3,),
+    (22, 0x003FFFD4,),
+    (22, 0x003FFFD5,),
+    (23, 0x007FFFD9,),
+    (22, 0x003FFFD6,),
+    (23, 0x007FFFDA,),
+    (23, 0x007FFFDB,),
+    (23, 0x007FFFDC,),
+    (23, 0x007FFFDD,),
+    (23, 0x007FFFDE,),
+    (24, 0x00FFFFEB,),
+    (23, 0x007FFFDF,),
+    (24, 0x00FFFFEC,),
+    (24, 0x00FFFFED,),
+    (22, 0x003FFFD7,),
+    (23, 0x007FFFE0,),
+    (24, 0x00FFFFEE,),
+    (23, 0x007FFFE1,),
+    (23, 0x007FFFE2,),
+    (23, 0x007FFFE3,),
+    (23, 0x007FFFE4,),
+    (21, 0x001FFFDC,),
+    (22, 0x003FFFD8,),
+    (23, 0x007FFFE5,),
+    (22, 0x003FFFD9,),
+    (23, 0x007FFFE6,),
+    (23, 0x007FFFE7,),
+    (24, 0x00FFFFEF,),
+    (22, 0x003FFFDA,),
+    (21, 0x001FFFDD,),
+    (20, 0xFFFE9,),
+    (22, 0x003FFFDB,),
+    (22, 0x003FFFDC,),
+    (23, 0x007FFFE8,),
+    (23, 0x007FFFE9,),
+    (21, 0x001FFFDE,),
+    (23, 0x007FFFEA,),
+    (22, 0x003FFFDD,),
+    (22, 0x003FFFDE,),
+    (24, 0x00FFFFF0,),
+    (21, 0x001FFFDF,),
+    (22, 0x003FFFDF,),
+    (23, 0x007FFFEB,),
+    (23, 0x007FFFEC,),
+    (21, 0x001FFFE0,),
+    (21, 0x001FFFE1,),
+    (22, 0x003FFFE0,),
+    (21, 0x001FFFE2,),
+    (23, 0x007FFFED,),
+    (22, 0x003FFFE1,),
+    (23, 0x007FFFEE,),
+    (23, 0x007FFFEF,),
+    (20, 0xFFFEA,),
+    (22, 0x003FFFE2,),
+    (22, 0x003FFFE3,),
+    (22, 0x003FFFE4,),
+    (23, 0x007FFFF0,),
+    (22, 0x003FFFE5,),
+    (22, 0x003FFFE6,),
+    (23, 0x007FFFF1,),
+    (26, 0x03FFFFE0,),
+    (26, 0x03FFFFE1,),
+    (20, 0xFFFEB,),
+    (19, 0x7FFF1,),
+    (22, 0x003FFFE7,),
+    (23, 0x007FFFF2,),
+    (22, 0x003FFFE8,),
+    (25, 0x01FFFFEC,),
+    (26, 0x03FFFFE2,),
+    (26, 0x03FFFFE3,),
+    (26, 0x03FFFFE4,),
+    (27, 0x07FFFFDE,),
+    (27, 0x07FFFFDF,),
+    (26, 0x03FFFFE5,),
+    (24, 0x00FFFFF1,),
+    (25, 0x01FFFFED,),
+    (19, 0x7FFF2,),
+    (21, 0x001FFFE3,),
+    (26, 0x03FFFFE6,),
+    (27, 0x07FFFFE0,),
+    (27, 0x07FFFFE1,),
+    (26, 0x03FFFFE7,),
+    (27, 0x07FFFFE2,),
+    (24, 0x00FFFFF2,),
+    (21, 0x001FFFE4,),
+    (21, 0x001FFFE5,),
+    (26, 0x03FFFFE8,),
+    (26, 0x03FFFFE9,),
+    (28, 0x0FFFFFFD,),
+    (27, 0x07FFFFE3,),
+    (27, 0x07FFFFE4,),
+    (27, 0x07FFFFE5,),
+    (20, 0xFFFEC,),
+    (24, 0x00FFFFF3,),
+    (20, 0xFFFED,),
+    (21, 0x001FFFE6,),
+    (22, 0x003FFFE9,),
+    (21, 0x001FFFE7,),
+    (21, 0x001FFFE8,),
+    (23, 0x007FFFF3,),
+    (22, 0x003FFFEA,),
+    (22, 0x003FFFEB,),
+    (25, 0x01FFFFEE,),
+    (25, 0x01FFFFEF,),
+    (24, 0x00FFFFF4,),
+    (24, 0x00FFFFF5,),
+    (26, 0x03FFFFEA,),
+    (23, 0x007FFFF4,),
+    (26, 0x03FFFFEB,),
+    (27, 0x07FFFFE6,),
+    (26, 0x03FFFFEC,),
+    (26, 0x03FFFFED,),
+    (27, 0x07FFFFE7,),
+    (27, 0x07FFFFE8,),
+    (27, 0x07FFFFE9,),
+    (27, 0x07FFFFEA,),
+    (27, 0x07FFFFEB,),
+    (28, 0x0FFFFFFE,),
+    (27, 0x07FFFFEC,),
+    (27, 0x07FFFFED,),
+    (27, 0x07FFFFEE,),
+    (27, 0x07FFFFEF,),
+    (27, 0x07FFFFF0,),
+    (26, 0x03FFFFEE,),
+    (30, 0x3FFFFFFF,),
+];
+
+/// QPACK/HPACK variable-length integer (RFC 9204 §3.2.1).  `prefix_bits` is
+/// the number of bits of the first octet that carry the value.
+fn qp_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> Option<u64> {
+    let max = (1u64 << prefix_bits) - 1;
+    let cur = *buf.get(*pos)?;
+    *pos += 1;
+    let mask = max as u8;
+    let mut val = (cur & mask) as u64;
+    if val < max || prefix_bits == 0 {
+        return Some(val);
     }
-    // Skip the 2-byte QPACK prefix (Required Insert Count + Delta Base).
-    let first = payload[2];
-    // Indexed static field line: top two bits are `11`.
-    if first & 0xc0 == 0xc0 {
-        // 6-bit integer prefix: if all 6 bits are set (0x3f), the index
-        // overflows into the next byte (RFC 9204 §3.2.1 integer encoding).
-        let idx: usize = if first & 0x3f == 0x3f {
-            if payload.len() < 4 {
+    let mut shift = 0u32;
+    loop {
+        let cur = *buf.get(*pos)?;
+        *pos += 1;
+        val += ((cur & 0x7f) as u64) << shift;
+        if cur & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+}
+
+// ─── Huffman decoding (RFC 7541 Appendix B) ──────────────────────────────────
+
+#[derive(Clone, Copy)]
+struct HuffNode {
+    left: i32,
+    right: i32,
+    sym: i16, // 0..=255 = symbol, -1 = internal, -2 = EOS
+}
+
+fn huff_trie() -> &'static [HuffNode] {
+    use std::sync::LazyLock;
+    static TRIE: LazyLock<Vec<HuffNode>> = LazyLock::new(|| {
+        let mut nodes = vec![HuffNode {
+            left: -1,
+            right: -1,
+            sym: -1,
+        }];
+        for (sym, &(bits, code)) in HUFFMAN_ENCODE.iter().enumerate() {
+            let mut node = 0i32;
+            for i in (0..bits).rev() {
+                let bit = ((code >> i) & 1) as usize;
+                let child = if bit == 0 {
+                    nodes[node as usize].left
+                } else {
+                    nodes[node as usize].right
+                };
+                let idx = if child >= 0 {
+                    child as usize
+                } else {
+                    let idx = nodes.len() as i32;
+                    nodes.push(HuffNode {
+                        left: -1,
+                        right: -1,
+                        sym: -1,
+                    });
+                    if bit == 0 {
+                        nodes[node as usize].left = idx;
+                    } else {
+                        nodes[node as usize].right = idx;
+                    }
+                    idx as usize
+                };
+                node = idx as i32;
+            }
+            nodes[node as usize].sym = if sym == 256 { -2 } else { sym as i16 };
+        }
+        nodes
+    });
+    &TRIE
+}
+
+/// Decode a Huffman-encoded string (RFC 7541 §5.2).  Trailing padding bits
+/// that form a prefix of the EOS symbol are accepted.
+fn decode_huffman(input: &[u8]) -> Option<Vec<u8>> {
+    let nodes = huff_trie();
+    let mut out = Vec::with_capacity(input.len());
+    let mut node = 0i32;
+    for b in input {
+        for i in (0..8).rev() {
+            let bit = ((b >> i) & 1) as usize;
+            let child = if bit == 0 {
+                nodes[node as usize].left
+            } else {
+                nodes[node as usize].right
+            };
+            if child < 0 {
                 return None;
             }
-            0x3f + payload[3] as usize
-        } else {
-            (first & 0x3f) as usize
-        };
-        // QPACK static table :status entries (RFC 9204 Appendix A).
-        return match idx {
-            24 => Some(103),
-            25 => Some(200),
-            26 => Some(304),
-            27 => Some(404),
-            28 => Some(503),
-            64 => Some(100),
-            65 => Some(204),
-            66 => Some(206),
-            67 => Some(302),
-            68 => Some(400),
-            69 => Some(403),
-            70 => Some(421),
-            71 => Some(425),
-            72 => Some(500),
-            _ => None,
-        };
-    }
-    // Fallback: scan for a literal ":status" name with an ASCII value.
-    // Format: length-prefixed name + length-prefixed value (no Huffman).
-    let fields = &payload[2..];
-    let prefix = b"\x06:status\x03";
-    fields.windows(prefix.len() + 3).find_map(|w| {
-        if w.starts_with(prefix) {
-            let v = &w[prefix.len()..prefix.len() + 3];
-            std::str::from_utf8(v).ok().and_then(|s| s.parse().ok())
-        } else {
-            None
+            match nodes[child as usize].sym {
+                s if s >= 0 => {
+                    out.push(s as u8);
+                    node = 0i32;
+                }
+                -2 => return None, // EOS mid-stream
+                _ => node = child,
+            }
         }
+    }
+    if node == 0 {
+        return Some(out);
+    }
+    // Partial code left over: must be a prefix of the all-ones EOS padding.
+    let mut n = node;
+    loop {
+        let right = nodes[n as usize].right;
+        if right < 0 {
+            return None;
+        }
+        match nodes[right as usize].sym {
+            -2 => return Some(out), // padding terminated at EOS
+            s if s >= 0 => return None,
+            _ => n = right,
+        }
+    }
+}
+
+/// Decode the HTTP status code from a QPACK-encoded field section.
+///
+/// The client advertises no QPACK table capacity (empty SETTINGS), so the
+/// server may only use static-table references and literal field lines — this
+/// decoder skips those forms and rejects dynamic references.  Both plain and
+/// Huffman-encoded names/values are handled; quic-go's encoder always
+/// Huffman-encodes strings (hysteria's server is quic-go based).
+fn decode_qpack_status(payload: &[u8]) -> Option<u16> {
+    let mut pos = 0usize;
+    // Header block prefix: Required Insert Count (8-bit prefix) + Delta Base
+    // (7-bit prefix).
+    qp_int(payload, &mut pos, 8)?;
+    qp_int(payload, &mut pos, 7)?;
+    while pos < payload.len() {
+        let b = payload[pos];
+        if b & 0x80 != 0 {
+            // 1xxxxxxx: indexed field line; T=1 → static.
+            if b & 0x40 == 0 {
+                return None; // dynamic reference: no table granted
+            }
+            let idx = qp_int(payload, &mut pos, 6)?;
+            return static_status(idx);
+        }
+        if b & 0xc0 == 0x40 {
+            // 01xxxxxx: literal with name reference; T=1 → static.
+            if b & 0x10 == 0 {
+                return None; // dynamic reference: no table granted
+            }
+            let name_idx = qp_int(payload, &mut pos, 4)?;
+            let h = payload.get(pos)? & 0x80 != 0;
+            let len = qp_int(payload, &mut pos, 7)? as usize;
+            let raw = payload.get(pos..pos + len)?;
+            pos += len;
+            if (24..=28).contains(&name_idx) {
+                // ":status"
+                let value = if h {
+                    decode_huffman(raw)?
+                } else {
+                    raw.to_vec()
+                };
+                let s = std::str::from_utf8(&value).ok()?;
+                return s.parse().ok();
+            }
+            continue;
+        }
+        if b & 0xe0 == 0x20 {
+            // 001xxxxx: literal with literal name; H flag at bit 3.
+            let h_name = b & 0x08 != 0;
+            let name_len = qp_int(payload, &mut pos, 3)? as usize;
+            let raw_name = payload.get(pos..pos + name_len)?;
+            pos += name_len;
+            let name = if h_name {
+                decode_huffman(raw_name)?
+            } else {
+                raw_name.to_vec()
+            };
+            let h_val = payload.get(pos)? & 0x80 != 0;
+            let val_len = qp_int(payload, &mut pos, 7)? as usize;
+            let raw_val = payload.get(pos..pos + val_len)?;
+            if name == b":status" {
+                let value = if h_val {
+                    decode_huffman(raw_val)?
+                } else {
+                    raw_val.to_vec()
+                };
+                let s = std::str::from_utf8(&value).ok()?;
+                return s.parse().ok();
+            }
+            pos += val_len;
+            continue;
+        }
+        return None; // post-base / encoder-stream forms never appear here
+    }
+    None
+}
+
+/// Resolve a QPACK static-table index to an HTTP status code, for the
+/// `:status` entries (RFC 9204 Appendix A: 24-28 and 63-71 in this table).
+fn static_status(idx: u64) -> Option<u16> {
+    Some(match idx {
+        24 => 103,
+        25 => 200,
+        26 => 304,
+        27 => 404,
+        28 => 503,
+        63 => 100,
+        64 => 204,
+        65 => 206,
+        66 => 302,
+        67 => 400,
+        68 => 403,
+        69 => 421,
+        70 => 425,
+        71 => 500,
+        _ => return None,
     })
 }
 
@@ -488,7 +731,8 @@ fn decode_qpack_status(payload: &[u8]) -> Option<u16> {
 /// * `proxy_addr` - UDP socket address of the Hysteria2 proxy server.
 /// * `target` - Destination host/port to forward to.
 /// * `entry` - Proxy configuration.
-///   - `username` — proxy password (sent as `proxy-authorization: Basic :<pw>`).
+///   - `username`/`password` — joined as the `Hysteria-Auth` value
+///     (`hy2://pass@` or `hy2://user:pass@`).
 ///   - `extra["sni"]` — TLS SNI override (defaults to proxy hostname/IP).
 ///   - `extra["skip-verify"]` — `"true"` to skip TLS cert validation.
 /// * `tls_skip_verify` - Skips TLS cert validation when `true` (CLI `-k` flag).
@@ -508,6 +752,43 @@ pub async fn connect(
             .get("skip-verify")
             .map(|v| v == "true")
             .unwrap_or(false);
+    let endpoint = build_quic_client_endpoint(skip_verify, proxy_addr)?;
+    connect_with_endpoint(endpoint, proxy_addr, target, entry, tls_skip_verify).await
+}
+
+/// Connect to a Hysteria2 proxy reached as an *inner* chain hop: the stream
+/// `stream` was already relayed by the preceding hop to the QUIC server's
+/// address, so the QUIC datagrams ride it (see [`super::quic_stream`])
+/// instead of opening a fresh local UDP socket (which would bypass the chain).
+pub async fn connect_over_stream(
+    stream: BoxStream,
+    target: &Target,
+    entry: &ProxyEntry,
+    tls_skip_verify: bool,
+) -> Result<BoxStream> {
+    let skip_verify = tls_skip_verify
+        || entry
+            .extra
+            .get("skip-verify")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+    let client_config = build_quic_client_config(skip_verify)?;
+    let (endpoint, peer) = super::quic_stream::endpoint_over_stream(client_config, stream).await?;
+    connect_with_endpoint(endpoint, peer, target, entry, tls_skip_verify).await
+}
+
+/// Shared QUIC/HTTP3 handshake: connect, authenticate, and open a TCPRequest
+/// stream to `target`.  `server_addr` is the address the QUIC layer dials
+/// (the real proxy address, or the loopback bridge peer for stream-carried
+/// sessions).
+async fn connect_with_endpoint(
+    endpoint: Endpoint,
+    server_addr: SocketAddr,
+    target: &Target,
+    entry: &ProxyEntry,
+    tls_skip_verify: bool,
+) -> Result<BoxStream> {
+    let _ = tls_skip_verify; // endpoint config is built by the callers
     let sni_raw = entry.extra.get("sni").map(String::as_str).unwrap_or("");
     let sni = if sni_raw.is_empty() {
         entry.addr.as_str()
@@ -515,10 +796,9 @@ pub async fn connect(
         sni_raw
     };
 
-    let endpoint = build_quic_client_endpoint(skip_verify, proxy_addr)?;
-    tracing::debug!("hy2: dialing {proxy_addr} (sni={sni})");
+    tracing::debug!("hy2: dialing {server_addr} (sni={sni})");
     let conn: quinn::Connection = endpoint
-        .connect(proxy_addr, sni)
+        .connect(server_addr, sni)
         .context("QUIC connect")?
         .await
         .context("QUIC handshake")?;
@@ -553,69 +833,227 @@ pub async fn connect(
         Target::Host(h, port) => format!("{h}:{port}"),
     };
 
-    let proxy_auth_header;
-    let proxy_auth = if let Some(pw) = entry.username.as_deref() {
-        proxy_auth_header = format!("Basic {}", BASE64.encode(format!(":{pw}")));
-        Some(proxy_auth_header.as_str())
-    } else {
-        None
+    // Hysteria2 has no per-stream username/password framing: the whole
+    // userinfo string is the `Hysteria-Auth` value.  `hy2://pass@` and
+    // `hy2://user:pass@` both map onto it verbatim.
+    let auth = match (&entry.username, &entry.password) {
+        (Some(u), Some(p)) => format!("{u}:{p}"),
+        (Some(u), None) | (None, Some(u)) => u.clone(),
+        _ => String::new(),
     };
 
-    let (mut send, mut recv) = conn.open_bi().await.context("open request stream")?;
-    tracing::debug!("hy2: sending CONNECT {authority}");
-    send.write_all(&build_connect_frame(&authority, proxy_auth))
+    // ── 1. Authenticate: HTTP/3 `POST /auth` (host: hysteria) ──────────────
+    // The server treats the connection as a proxy connection only after this
+    // exchange; every other request hits its HTTP masquerade (404).  The auth
+    // response is identified by `:status: 233` (HyOK).
+    let (mut a_send, mut a_recv) = conn.open_bi().await.context("open h3 auth stream")?;
+    tracing::debug!("hy2: sending auth ({} bytes)", auth.len());
+    a_send
+        .write_all(&build_auth_frame(&auth))
         .await
-        .context("send CONNECT headers")?;
+        .context("send auth request")?;
+    // Half-close: the auth request has no body.
+    a_send.finish().context("finish auth stream")?;
 
-    // Read and validate the response HEADERS frame.
-    let frame_type = read_h3_varint(&mut recv)
+    let frame_type = read_h3_varint(&mut a_recv)
         .await
-        .context("response frame type")?;
+        .context("auth frame type")?;
     if frame_type != 0x01 {
-        bail!("hysteria2: expected HEADERS frame (0x01), got {frame_type:#x}");
+        bail!("hysteria2: auth response not HEADERS ({frame_type:#x})");
     }
-    let frame_len = read_h3_varint(&mut recv)
+    let frame_len = read_h3_varint(&mut a_recv)
         .await
-        .context("response frame len")?;
+        .context("auth frame len")?;
     if frame_len > 4096 {
-        bail!("hysteria2: response HEADERS frame too large ({frame_len} bytes)");
+        bail!("hysteria2: auth HEADERS too large ({frame_len} bytes)");
     }
     let mut payload = vec![0u8; frame_len as usize];
-    recv.read_exact(&mut payload)
+    a_recv
+        .read_exact(&mut payload)
         .await
-        .context("read response HEADERS")?;
-
-    tracing::debug!(
-        "hy2: response frame type={frame_type:#x} len={frame_len} payload={payload:02x?}"
-    );
-    let status = decode_qpack_status(&payload);
-    if status != Some(200) {
-        let status_str = status
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| "unknown".to_string());
-        bail!("hysteria2: proxy returned {status_str} (expected 200)");
+        .context("read auth HEADERS")?;
+    let status = decode_qpack_status(&payload).context(format!(
+        "hysteria2: auth response missing :status (reply {payload:02x?})"
+    ))?;
+    if status != 233 {
+        bail!("hysteria2: auth rejected (status {status}, expected 233; reply {payload:02x?})");
     }
-    // A genuine Hysteria2 server waits for client data before sending anything.
-    // Masquerade servers push a rejection body (e.g. "AccessDenied") immediately
-    // after the 200 HEADERS — arriving in the QUIC receive buffer before we write
-    // a single byte.  A 1 ms probe distinguishes them without harming latency on
-    // real connections.
-    match tokio::time::timeout(Duration::from_millis(1), recv.read(&mut [0u8; 1])).await {
-        Err(_) => {} // timeout → server is waiting for us (genuine connection)
-        Ok(_) => bail!("hysteria2: server sent data before client (masquerade / auth rejected)"),
+    tracing::debug!("hy2: authenticated");
+
+    // ── 2. TCP request on a fresh stream ───────────────────────────────────
+    let (mut send, mut recv) = conn.open_bi().await.context("open tcp request stream")?;
+    tracing::debug!("hy2: sending TCPRequest {authority}");
+    send.write_all(&build_tcp_request_frame(&authority))
+        .await
+        .context("send TCPRequest")?;
+
+    // TCPResponse: [u8 status][varint msg_len][msg][varint pad_len][pad].  The
+    // server always sends the trailing message + padding (even on success), so
+    // consume the whole response before the stream becomes a raw relay.
+    let mut status = [0u8; 1];
+    recv.read_exact(&mut status)
+        .await
+        .context("read TCPResponse status")?;
+    let msg_len = read_h3_varint(&mut recv).await.unwrap_or(0).min(1024) as usize;
+    let mut msg = vec![0u8; msg_len];
+    let _ = recv.read_exact(&mut msg).await;
+    let pad_len = read_h3_varint(&mut recv).await.unwrap_or(0).min(4096) as usize;
+    let mut pad = vec![0u8; pad_len];
+    let _ = recv.read_exact(&mut pad).await;
+    if status[0] != 0x00 {
+        bail!(
+            "hysteria2: proxy refused (status {:?}, {})",
+            status[0],
+            String::from_utf8_lossy(&msg)
+        );
     }
 
     tracing::debug!("hy2: tunnel established to {authority}");
 
-    Ok(Box::new(Http3DataStream {
+    Ok(Box::new(crate::proxy::hysteria::QuicStream {
         send,
         recv,
-        _ctrl: ctrl,
         _conn: conn,
         _endpoint: endpoint,
-        read_buf: BytesMut::new(),
-        data_remaining: 0,
-        skip_remaining: 0,
-        write_frame: None,
+        _ctrl: Some(ctrl),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huffman_roundtrip_all_symbols() {
+        let input: Vec<u8> = (0u8..=255).collect();
+        // Encode with the same table (encode side is trivial bit packing).
+        let mut bits: Vec<u8> = Vec::new();
+        for &sym in &input {
+            let (nb, code) = HUFFMAN_ENCODE[sym as usize];
+            for i in (0..nb).rev() {
+                bits.push(((code >> i) & 1) as u8);
+            }
+        }
+        // Pad to a byte boundary with EOS prefix (ones).
+        while !bits.len().is_multiple_of(8) {
+            bits.push(1);
+        }
+        let encoded: Vec<u8> = bits
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | b))
+            .collect();
+        let decoded = decode_huffman(&encoded).unwrap();
+        assert_eq!(decoded, input);
+    }
+
+    // RFC 7541 §C.4.1: Huffman encoding of "www.example.com".
+    #[test]
+    fn huffman_rfc7541_example() {
+        let encoded = [
+            0xf1u8, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+        ];
+        assert_eq!(decode_huffman(&encoded).unwrap(), b"www.example.com");
+    }
+
+    // The bytes quic-go's QPACK encoder produces for `:status: 233`: indexed
+    // name reference 24 (4-bit integer: 15 + cont 9), Huffman-encoded value.
+    #[test]
+    fn qpack_status_family() {
+        let mut huff = Vec::new();
+        for c in b"233" {
+            let (nb, code) = HUFFMAN_ENCODE[*c as usize];
+            for i in (0..nb).rev() {
+                huff.push(((code >> i) & 1) as u8);
+            }
+        }
+        while !huff.len().is_multiple_of(8) {
+            huff.push(1);
+        }
+        let huff_bytes: Vec<u8> = huff
+            .chunks(8)
+            .map(|c| c.iter().fold(0u8, |acc, &b| (acc << 1) | b))
+            .collect();
+        let mut quic_go = vec![0x00u8, 0x00, 0x5f, 0x09, 0x80 | huff_bytes.len() as u8];
+        quic_go.extend_from_slice(&huff_bytes);
+        assert_eq!(decode_qpack_status(&quic_go), Some(233));
+
+        // Helper form: literal name :status, plain value "233".
+        let mut literal = vec![0x00u8, 0x00];
+        literal.extend(encode_literal_header(b":status", b"233"));
+        assert_eq!(decode_qpack_status(&literal), Some(233));
+
+        // Indexed static: 0xDB = :status: 404.
+        assert_eq!(decode_qpack_status(&[0x00, 0x00, 0xdb]), Some(404));
+
+        // Missing :status returns None.
+        assert_eq!(decode_qpack_status(&[0x00, 0x00]), None);
+    }
+
+    #[test]
+    fn qpack_varint_continuations() {
+        // 24 with a 4-bit prefix: 15 + cont 9.
+        let buf = vec![0x0f, 0x09];
+        let mut pos = 0;
+        assert_eq!(qp_int(&buf, &mut pos, 4), Some(24));
+        assert_eq!(pos, 2);
+        // 7 with a 3-bit prefix is exactly 2^3-1 → continuation byte 0.
+        let mut pos = 0;
+        assert_eq!(qp_int(&[0x07, 0x00], &mut pos, 3), Some(7));
+        assert_eq!(pos, 2);
+        // Bare single-byte form.
+        let mut pos = 0;
+        assert_eq!(qp_int(&[0x03], &mut pos, 3), Some(3));
+        assert_eq!(pos, 1);
+    }
+
+    #[test]
+    fn auth_frame_has_post_and_ccrx() {
+        let f = build_auth_frame("sec");
+        // Frame type 0x01 (HEADERS), QPACK RIC/delta, indexed POST (0xD4 = 0xC0|20).
+        assert_eq!(f[0], 0x01);
+        let payload = &f[3..];
+        assert_eq!(payload[0], 0x00);
+        assert_eq!(payload[1], 0x00);
+        assert_eq!(payload[2], 0xd4);
+        // hysteria-cc-rx present.
+        let cc = extract_literal_name(payload, b"hysteria-cc-rx");
+        assert_eq!(cc.as_deref(), Some("0"));
+    }
+
+    fn extract_literal_name(payload: &[u8], name: &[u8]) -> Option<String> {
+        let mut pos = 2usize;
+        while pos < payload.len() {
+            let b = payload[pos];
+            if b >> 5 != 0b001 {
+                pos += 1;
+                continue;
+            }
+            let (len, n) = {
+                let mut p = pos;
+                let l = qp_int(payload, &mut p, 3)?;
+                (l as usize, p)
+            };
+            pos = n;
+            let found = payload.get(pos..pos + len)?;
+            pos += len;
+            let _h = payload.get(pos)? & 0x80 != 0;
+            let vlen = qp_int(payload, &mut pos, 7)? as usize;
+            let value = payload.get(pos..pos + vlen)?;
+            pos += vlen;
+            if found == name {
+                return std::str::from_utf8(value).ok().map(String::from);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn tcp_request_frame_wire_format() {
+        let f = build_tcp_request_frame("1.2.3.4:443").to_vec();
+        // [QUIC varint 0x401][varint 10]["1.2.3.4:443"][varint 0]
+        assert_eq!(&f[..2], &[0x44, 0x01]);
+        assert_eq!(f[2], 11);
+        assert_eq!(&f[3..14], b"1.2.3.4:443");
+        assert_eq!(f[14], 0);
+    }
 }

@@ -175,8 +175,13 @@ pub fn add_address(index: u32, addr: IpAddr, prefix_len: u8) -> Result<(), Netli
         IpAddr::V4(_) => AddressFamily::Inet,
         IpAddr::V6(_) => AddressFamily::Inet6,
     };
-    addr_msg.attributes.push(AddressAttribute::Address(addr));
+    // IFA_LOCAL must be pushed before IFA_ADDRESS: the kernel only creates the
+    // local /128 route (which makes the address routable for egress) when LOCAL
+    // comes first — the exact order `ip -6 addr add` uses. Netlink attributes
+    // are otherwise order-independent by type, so this looks like a no-op to a
+    // future cleanup; it is not (verified byte-for-byte against iproute2).
     addr_msg.attributes.push(AddressAttribute::Local(addr));
+    addr_msg.attributes.push(AddressAttribute::Address(addr));
 
     let mut msg = NetlinkMessage::new(
         NetlinkHeader::default(),
@@ -268,12 +273,29 @@ mod tests {
         let child_pid = unsafe {
             nix::sched::clone(
                 Box::new(move || {
+                    // The cloned child's stderr is not captured by the test
+                    // harness, so mirror diagnostics to /tmp/netlink_diag.log
+                    // (also eprintln'd for --nocapture runs).
+                    let diag = "/tmp/netlink_diag.log";
+                    let note = |s: &str| {
+                        eprintln!("{s}");
+                        let _ = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(diag)
+                            .and_then(|mut f| {
+                                use std::io::Write;
+                                f.write_all(s.as_bytes()).and_then(|_| f.write_all(b"\n"))
+                            });
+                    };
+                    let _ = std::fs::remove_file(diag);
+
                     // Write uid/gid maps to become root inside the namespace.
                     if std::fs::write("/proc/self/setgroups", "deny\n").is_err()
                         || std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).is_err()
                         || std::fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).is_err()
                     {
-                        eprintln!("failed to write uid/gid maps");
+                        note("failed to write uid/gid maps");
                         return 1;
                     }
 
@@ -284,7 +306,7 @@ mod tests {
                         .map(|s| s.success())
                         .unwrap_or(false);
                     if !ok {
-                        eprintln!("ip tuntap add failed");
+                        note("ip tuntap add failed");
                         return 1;
                     }
 
@@ -292,7 +314,7 @@ mod tests {
                     let idx = match get_index("tun0") {
                         Ok(i) => i,
                         Err(e) => {
-                            eprintln!("get_index(tun0) failed: {e}");
+                            note(&format!("get_index(tun0) failed: {e}"));
                             return 1;
                         }
                     };
@@ -300,20 +322,71 @@ mod tests {
                     // Assign 169.254.42.1/24.
                     let addr = "169.254.42.1".parse().unwrap();
                     if let Err(e) = add_address(idx, addr, 24) {
-                        eprintln!("add_address failed: {e}");
+                        note(&format!("add_address failed: {e}"));
                         return 1;
                     }
 
                     // Bring the interface up.
                     if let Err(e) = set_up(idx) {
-                        eprintln!("set_up failed: {e}");
+                        note(&format!("set_up failed: {e}"));
                         return 1;
                     }
 
                     // Verify: /proc/net/fib_trie should contain the assigned IP.
                     let trie = std::fs::read_to_string("/proc/net/fib_trie").unwrap_or_default();
                     if !trie.contains("169.254.42.1") {
-                        eprintln!("IP not found in /proc/net/fib_trie");
+                        note("IP not found in /proc/net/fib_trie");
+                        return 1;
+                    }
+
+                    // Binary-side v6 child setup path (mirrors child_setup):
+                    // assign fd00::1/64 exactly like the TUN child does.
+                    let addr6: std::net::IpAddr = "fd00::1".parse().unwrap();
+                    if let Err(e) = add_address(idx, addr6, 64) {
+                        note(&format!("add_address(v6) failed: {e}"));
+                        return 1;
+                    }
+                    // The address must be assigned to the interface.
+                    let show = std::process::Command::new("ip")
+                        .args(["-6", "addr", "show", "dev", "tun0"])
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    if !show.contains("fd00::1/64") {
+                        note(&format!("fd00::1/64 not assigned to tun0:\n{show}"));
+                        return 1;
+                    }
+                    // ...and the kernel must have installed the connected /64
+                    // route (main table, visible in /proc/net/ipv6_route as the
+                    // expanded 32-hex network address + "40" = prefix 64).
+                    let routes =
+                        std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+                    let ip6 = match addr6 {
+                        std::net::IpAddr::V6(a) => a,
+                        std::net::IpAddr::V4(_) => unreachable!(),
+                    };
+                    let mut net = ip6.octets();
+                    for b in &mut net[8..] {
+                        *b = 0; // /64: zero the host bits
+                    }
+                    let net_hex: String = net.iter().map(|b| format!("{b:02x}")).collect();
+                    if !routes.contains(&format!("{net_hex} 40")) {
+                        note(&format!(
+                            "connected /64 route missing from ipv6_route:\n{routes}"
+                        ));
+                        return 1;
+                    }
+
+                    // Default IPv6 route via this interface (same call as
+                    // set_default_gateway(tun_idx, AddressFamily::Inet6)).
+                    if let Err(e) = set_default_gateway(idx, AddressFamily::Inet6) {
+                        note(&format!("set_default_gateway(v6) failed: {e}"));
+                        return 1;
+                    }
+                    let routes =
+                        std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+                    if !routes.contains("00000000000000000000000000000000 00") {
+                        note("IPv6 default route missing from /proc/net/ipv6_route");
                         return 1;
                     }
 

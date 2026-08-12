@@ -315,10 +315,13 @@ mod tests {
 
     #[test]
     fn test_path_empty_service_name() {
-        let path = if "".is_empty() {
+        // Non-const empty service name: exercises the empty branch at runtime
+        // (a const `""` would make clippy flag the `is_empty` check as dead).
+        let svc = String::new();
+        let path = if svc.is_empty() {
             "/Tun".to_owned()
         } else {
-            format!("/{}/Tun", "")
+            format!("/{svc}/Tun")
         };
         assert_eq!(path, "/Tun");
     }

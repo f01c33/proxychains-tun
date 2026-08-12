@@ -2,6 +2,7 @@ pub mod http;
 pub mod https;
 pub mod hysteria;
 pub mod hysteria2;
+pub mod quic_stream;
 pub mod raw;
 pub mod shadowsocks;
 pub mod socks4;

@@ -113,7 +113,12 @@ pub struct Config {
     /// selection.  Set to `0` to disable.  Default: 3.
     pub proxy_dead_threshold: usize,
     pub proxies: Vec<ProxyEntry>,
-    /// Subnet for fake DNS IPs (0–255, default 224).
+    /// Subnet for fake DNS IPs (0–255, default 198).
+    ///
+    /// Must be a unicast range: the fake IP must be routable through the TUN
+    /// interface by the child kernel.  The proxychains-ng default of 224.x.x.x
+    /// is multicast and is refused by the kernel before it ever reaches the
+    /// TUN, so it cannot be used here.
     pub dns_subnet: u8,
     pub connect_timeout_ms: u64,
     pub read_timeout_ms: u64,
@@ -130,7 +135,7 @@ impl Default for Config {
             chain_retries: 10,
             proxy_dead_threshold: 3,
             proxies: Vec::new(),
-            dns_subnet: 224,
+            dns_subnet: 198,
             connect_timeout_ms: 5_000,
             read_timeout_ms: 4_000,
             quiet: false,
@@ -279,7 +284,12 @@ pub fn parse_str(input: &str) -> Result<Config> {
 
 // ─── Proxy entry parser ───────────────────────────────────────────────────────
 
-fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
+/// Parse a single proxy entry: a share-link URI (`ss://`, `hy2://`, `socks5://`, …)
+/// or a space/tab-separated `type host port [user [pass]]` line.
+///
+/// Made public so auxiliary binaries like `probe_nodes` can reuse the exact
+/// same parsing the tunnel uses for node URIs.
+pub fn parse_proxy_entry(s: &str) -> Result<ProxyEntry> {
     // Try URI form first: socks5://user:pass@host:port
     if s.contains("://") {
         return parse_proxy_uri(s);
@@ -582,10 +592,24 @@ fn parse_proxy_uri(s: &str) -> Result<ProxyEntry> {
             .with_context(|| format!("no port in URI and no standard default for {proxy_type}"))?,
     };
 
-    let extra = uri
+    let mut extra = uri
         .query()
         .map(|q| parse_query_params(q.as_str()))
         .unwrap_or_default();
+
+    // Share-link generators express TLS tolerance with `insecure=1`,
+    // `allowInsecure=1`, or `skip-verify=true`; the proxy modules only read
+    // `extra["skip-verify"]`, so normalize.  Pre-existing `skip-verify` wins.
+    if !extra.contains_key("skip-verify") {
+        let insecure = extra
+            .get("insecure")
+            .or_else(|| extra.get("allowInsecure"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if insecure {
+            extra.insert("skip-verify".to_owned(), "true".to_owned());
+        }
+    }
 
     Ok(ProxyEntry {
         proxy_type,
@@ -1002,6 +1026,47 @@ mod tests {
     fn test_proxy_uri_socks4() {
         let cfg = parse_str("strict_chain\n[ProxyList]\nsocks4://10.0.0.1:1080").unwrap();
         assert_eq!(cfg.proxies[0].proxy_type, ProxyType::Socks4);
+    }
+
+    #[test]
+    fn test_proxy_uri_insecure_maps_to_skip_verify() {
+        // Real share-link generators tag self-signed nodes with insecure=1 /
+        // allowInsecure=1; the QUIC/TLS proxy modules read extra["skip-verify"].
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\nhy2://pw@198.51.100.7:443?insecure=1").unwrap();
+        assert_eq!(
+            cfg.proxies[0].extra.get("skip-verify").map(String::as_str),
+            Some("true"),
+            "insecure=1 must map to skip-verify"
+        );
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\nhy2://pw@198.51.100.8:443?allowInsecure=true")
+                .unwrap();
+        assert_eq!(
+            cfg.proxies[0].extra.get("skip-verify").map(String::as_str),
+            Some("true"),
+            "allowInsecure=true must map to skip-verify"
+        );
+    }
+
+    #[test]
+    fn test_proxy_uri_explicit_skip_verify_wins() {
+        // An explicit skip-verify=true must not be clobbered by insecure=0.
+        let cfg = parse_str(
+            "strict_chain\n[ProxyList]\nhy2://pw@198.51.100.9:443?insecure=0&skip-verify=true",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.proxies[0].extra.get("skip-verify").map(String::as_str),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn test_proxy_uri_no_insecure_no_skip_verify() {
+        let cfg =
+            parse_str("strict_chain\n[ProxyList]\nhy2://pw@198.51.100.10:443?sni=x.test").unwrap();
+        assert!(cfg.proxies[0].extra.get("skip-verify").is_none());
     }
 
     // T-04

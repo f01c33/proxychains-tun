@@ -345,6 +345,8 @@ async fn httpupgrade_upgrade(
     path: &str,
     host_header: &str,
 ) -> Result<BoxStream> {
+    let encoded = percent_encode_path(path);
+    let path = encoded.as_ref();
     let path_buf;
     let req_path = if path.is_empty() {
         "/"
@@ -408,9 +410,38 @@ pub async fn connect_fresh(
     connect(Box::new(tcp), sni, path, host_header, use_tls).await
 }
 
+/// Percent-encode non-ASCII bytes in an HTTP path component.
+///
+/// HTTP request-targets must be ASCII; proxy share-links sometimes embed
+/// emoji or other non-ASCII characters in the `path=` parameter.  This
+/// function encodes any byte with value ≥ 0x80 as `%XX` so the resulting
+/// string is a valid HTTP request-target.  Pure-ASCII paths are returned
+/// as-is via `Cow::Borrowed` with no allocation.
+fn percent_encode_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.is_ascii() {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len() * 3);
+    for byte in path.bytes() {
+        if byte.is_ascii() {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            let hi = b"0123456789ABCDEF"[(byte >> 4) as usize] as char;
+            let lo = b"0123456789ABCDEF"[(byte & 0xf) as usize] as char;
+            out.push(hi);
+            out.push(lo);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Perform the HTTP WebSocket upgrade handshake on `stream` and return a [`WsStream`].
 async fn ws_upgrade(mut stream: BoxStream, path: &str, host_header: &str) -> Result<WsStream> {
-    // Ensure path is a valid HTTP request-target (must start with '/').
+    // Ensure path is a valid HTTP request-target (must start with '/') and
+    // percent-encode any non-ASCII bytes so the request line is valid HTTP.
+    let encoded = percent_encode_path(path);
+    let path = encoded.as_ref();
     let path_buf;
     let ws_path = if path.is_empty() {
         "/"

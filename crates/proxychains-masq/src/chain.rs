@@ -597,8 +597,8 @@ fn hop_target(proxy: &ProxyEntry) -> Target {
     }
 }
 
-/// Resolve a hostname or IP string to a [`SocketAddr`] for protocols that
-/// require a concrete address at connect time (QUIC, WireGuard).
+/// Resolve a hostname or IP string to a [`SocketAddr`] for self-routed
+/// protocols (QUIC, WireGuard) that need a concrete address at connect time.
 async fn resolve_to_socket_addr(addr: &str, port: u16) -> Result<SocketAddr> {
     if let Ok(ip) = IpAddr::from_str(addr) {
         return Ok(SocketAddr::new(ip, port));
@@ -608,6 +608,23 @@ async fn resolve_to_socket_addr(addr: &str, port: u16) -> Result<SocketAddr> {
         .with_context(|| format!("failed to resolve host: {addr:?}"))?
         .next()
         .with_context(|| format!("no addresses for host: {addr:?}"))
+}
+
+/// Resolve the TLS SNI for a proxy entry.
+///
+/// Priority: `sni` param → `host` param → proxy address (hostname).
+/// A value is accepted only if it is non-empty, pure ASCII, and contains no
+/// `/` (which would indicate a URL watermark injected by proxy aggregators).
+fn resolve_sni<'a>(extra: &'a indexmap::IndexMap<String, String>, addr: &'a str) -> &'a str {
+    for key in ["sni", "host"] {
+        if let Some(v) = extra.get(key) {
+            let v = v.as_str();
+            if !v.is_empty() && v.is_ascii() && !v.contains('/') {
+                return v;
+            }
+        }
+    }
+    addr
 }
 
 /// Perform the appropriate protocol handshake for `prev_proxy` to connect to `next_target`.
@@ -638,16 +655,7 @@ async fn handshake(
         ProxyType::Trojan => {
             // Trojan URI: trojan://password@host:port — password is in the username field.
             let password = user.ok_or_else(|| anyhow::anyhow!("trojan: missing password"))?;
-            let sni_raw = prev_proxy
-                .extra
-                .get("sni")
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            let sni = if sni_raw.is_empty() || sni_raw.contains('/') {
-                prev_proxy.addr.as_str()
-            } else {
-                sni_raw
-            };
+            let sni = resolve_sni(&prev_proxy.extra, &prev_proxy.addr);
             trojan::connect(
                 stream,
                 &next_target,
@@ -661,16 +669,7 @@ async fn handshake(
         ProxyType::Vless => {
             // VLESS URI: vless://uuid@host:port — UUID is in the username field.
             let uuid = user.ok_or_else(|| anyhow::anyhow!("vless: missing uuid"))?;
-            let sni_raw = prev_proxy
-                .extra
-                .get("sni")
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            let sni = if sni_raw.is_empty() || sni_raw.contains('/') {
-                prev_proxy.addr.as_str()
-            } else {
-                sni_raw
-            };
+            let sni = resolve_sni(&prev_proxy.extra, &prev_proxy.addr);
             let cfg = vless::VlessConfig {
                 uuid,
                 sni,
@@ -682,27 +681,27 @@ async fn handshake(
             vless::connect(stream, &next_target, &cfg).await
         }
         ProxyType::Vmess => vmess::connect(stream, &next_target, prev_proxy, tls_skip_verify).await,
-        // QUIC-based protocols cannot be used as inner hops in a TCP chain.
-        // They must be the first (and only) hop and use their own QUIC endpoint.
+        // QUIC-based protocols reached as INNER hops run their datagrams over
+        // the stream the preceding hop already relayed to the QUIC server's
+        // address (see `quic_stream`).  They must NEVER drop the stream and
+        // open a fresh local UDP socket: that would bypass every preceding
+        // hop and leak the connection's origin.  Against a UDP-only server
+        // (no stream framing) the preceding hop's TCP connect fails loudly,
+        // which is the correct no-bypass behaviour.
         ProxyType::Hysteria => {
-            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
-            drop(stream);
-            hysteria::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
+            hysteria::connect_over_stream(stream, &next_target, prev_proxy, tls_skip_verify).await
         }
         ProxyType::Hysteria2 => {
-            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
-            drop(stream);
-            hysteria2::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
+            hysteria2::connect_over_stream(stream, &next_target, prev_proxy, tls_skip_verify).await
         }
         ProxyType::Tuic => {
-            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
-            drop(stream);
-            tuic::connect(proxy_addr, &next_target, prev_proxy, tls_skip_verify).await
+            tuic::connect_over_stream(stream, &next_target, prev_proxy, tls_skip_verify).await
         }
+        // WireGuard is a full IP tunnel (boringtun) over raw UDP, not QUIC:
+        // it cannot be carried inside a relayed stream, so as an inner hop it
+        // is rejected up front rather than silently bypassing the chain.
         ProxyType::WireGuard => {
-            let proxy_addr = resolve_to_socket_addr(&prev_proxy.addr, prev_proxy.port).await?;
-            drop(stream);
-            wireguard::connect(proxy_addr, &next_target, prev_proxy).await
+            anyhow::bail!("wireguard is only supported as the first hop (self-routed IP tunnel)")
         }
     }
 }
@@ -712,6 +711,12 @@ async fn handshake(
 /// All progress is appended to `line`; the caller is responsible for printing
 /// it atomically (via `eprintln!`) once this function returns.  Buffering
 /// avoids interleaved output when multiple chains are raced in parallel.
+///
+/// A self-routed FIRST hop (QUIC / WireGuard) opens its own transport and is
+/// handed a dummy stream by the caller; it must dial directly rather than
+/// carry its datagrams over that dummy.  Inner QUIC hops instead ride the
+/// stream the previous hop relayed (see `quic_stream`) — never a fresh local
+/// socket.
 async fn chain_from(
     line: &mut String,
     mut stream: BoxStream,
@@ -722,16 +727,20 @@ async fn chain_from(
 ) -> Result<BoxStream> {
     for i in 0..window.len() - 1 {
         line.push_str(&format!(" - {}:{}", window[i + 1].addr, window[i + 1].port));
-        let outcome = timeout(
-            handshake_timeout,
-            handshake(
-                stream,
-                window[i],
-                hop_target(window[i + 1]),
-                tls_skip_verify,
-            ),
-        )
-        .await;
+        let next_target = hop_target(window[i + 1]);
+        let outcome = if i == 0 && is_self_routed(&window[0].proxy_type) {
+            timeout(
+                handshake_timeout,
+                self_routed_connect(window[0], next_target, tls_skip_verify),
+            )
+            .await
+        } else {
+            timeout(
+                handshake_timeout,
+                handshake(stream, window[i], next_target, tls_skip_verify),
+            )
+            .await
+        };
         match outcome {
             Err(_elapsed) => {
                 line.push_str(" <--timed out");
@@ -747,12 +756,20 @@ async fn chain_from(
 
     // Final handshake: the last proxy connects us to the actual target.
     line.push_str(&format!(" - {target}"));
-    match timeout(
-        handshake_timeout,
-        handshake(stream, window[window.len() - 1], target, tls_skip_verify),
-    )
-    .await
-    {
+    let outcome = if window.len() == 1 && is_self_routed(&window[0].proxy_type) {
+        timeout(
+            handshake_timeout,
+            self_routed_connect(window[0], target, tls_skip_verify),
+        )
+        .await
+    } else {
+        timeout(
+            handshake_timeout,
+            handshake(stream, window[window.len() - 1], target, tls_skip_verify),
+        )
+        .await
+    };
+    match outcome {
         Err(_elapsed) => {
             line.push_str(" <--timed out");
             anyhow::bail!("handshake timed out");
@@ -765,5 +782,25 @@ async fn chain_from(
             line.push_str(&format!(" <--{e:#}"));
             Err(e)
         }
+    }
+}
+
+/// Open a self-routed (QUIC / WireGuard) FIRST hop's own transport and
+/// connect it to `target`.  The dummy stream the caller passed for this hop
+/// is intentionally unused.
+async fn self_routed_connect(
+    proxy: &ProxyEntry,
+    target: Target,
+    tls_skip_verify: bool,
+) -> Result<BoxStream> {
+    let proxy_addr = resolve_to_socket_addr(&proxy.addr, proxy.port).await?;
+    match proxy.proxy_type {
+        ProxyType::Hysteria => hysteria::connect(proxy_addr, &target, proxy, tls_skip_verify).await,
+        ProxyType::Hysteria2 => {
+            hysteria2::connect(proxy_addr, &target, proxy, tls_skip_verify).await
+        }
+        ProxyType::Tuic => tuic::connect(proxy_addr, &target, proxy, tls_skip_verify).await,
+        ProxyType::WireGuard => wireguard::connect(proxy_addr, &target, proxy).await,
+        _ => unreachable!("non-self-routed type reached self_routed_connect"),
     }
 }
