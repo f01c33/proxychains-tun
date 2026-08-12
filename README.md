@@ -26,13 +26,34 @@ namespace isolation approach.
 |-------------|--------------------------------------------------------------|
 | Plain       | SOCKS4 / SOCKS4a, SOCKS5, HTTP CONNECT, HTTPS CONNECT, raw   |
 | Encrypted   | Shadowsocks, Trojan, VLESS, VMess                            |
-| QUIC        | Hysteria, Hysteria2, TUIC                                    |
+| QUIC        | Hysteria, Hysteria2, TUIC (first hop only)                 |
 | IP tunnel   | WireGuard (first hop only)                                   |
 
 Mixed chains of any family are supported (`strict`, `dynamic`, `random`,
 `round_robin`). Chain hops may be specified either in legacy proxychains-ng form
 (`type host port [user pass]`) or as share-link URIs
 (`ss://`, `trojan://`, `vless://`, `vmess://`, `hy2://`, `tuic://`, `socks5://`, …).
+
+### Chain modes and self-healing
+
+QUIC-based proxies (`hy://`, `hy2://`, `tuic://`) and WireGuard open their own
+UDP transport, so they can only occupy the **first hop** of a chain.
+`strict_chain` / `dynamic_chain` reject a QUIC/WireGuard proxy after the first
+hop loudly, **before any connection is attempted**; `random_chain` and
+`round_robin_chain` exclude them from hops after the first automatically. (A
+QUIC hop may opt into riding the preceding hop's relayed stream with
+`?framing=stream` — the masq-to-masq stream-framing bridge.)
+
+Self-healing on broken proxies, per mode:
+
+| Mode | Self-healing |
+|---|---|
+| `strict_chain` | None — the order is honoured exactly as written; a dead proxy aborts. |
+| `dynamic_chain` | A dead proxy is skipped automatically (the chain anchor advances); a dead middle hop drops it and everything before it, and the remaining sub-chain is tried. |
+| `random_chain` | Dead proxies are excluded from the pool (after `proxy_dead_threshold` failures); a failed selection is retried fresh (`chain_retries` times). |
+| `round_robin_chain` | Dead proxies are excluded from the rotation (same threshold); remaining proxies rotate. |
+
+`proxy_dead_threshold = 0` disables the dead-proxy filter entirely.
 
 ## How it works
 
@@ -83,8 +104,16 @@ cargo build --release
 
 ## Configuration
 
-Copy `proxychains.example.conf`, edit the `[ProxyList]` section, and place it in one of
-the standard locations:
+Generate a fully-commented starting config with the binary itself (chain modes,
+self-healing behaviour, the QUIC-first rule, and the `[ProxyList]` format are
+all documented inline):
+
+```sh
+proxychains-tun --gen-config > proxychains.conf
+```
+
+Or copy `proxychains.example.conf`, edit the `[ProxyList]` section, and place it
+in one of the standard locations:
 
 ```sh
 cp proxychains.example.conf ~/.proxychains/proxychains.conf
@@ -101,7 +130,9 @@ Config file search order (same as proxychains-ng):
 ### Key options (see `proxychains.example.conf`)
 
 - Chain mode: `strict_chain`, `dynamic_chain`, `random_chain`, `round_robin_chain`;
-  `chain_len` for random/round-robin.
+  `chain_len` for random/round-robin, `chain_retries` for random/round-robin.
+- `proxy_dead_threshold <N>` — cumulative failures (TCP connect or handshake)
+  after which a proxy is excluded from chain selections (self-healing; `0` disables).
 - `remote_dns_subnet <N>` — class-A subnet for fake IPs (default `198`, i.e. `198.0.0.0/8`,
   which is unicast and routable to the TUN; multicast `224/4` is refused by the kernel).
 - `tcp_connect_time_out <ms>` — per-hop connect timeout.
@@ -225,3 +256,8 @@ GPLv3. See [LICENSE](LICENSE).
 - [oniux](https://gitlab.torproject.org/tpo/core/oniux) by the Tor Project — Linux
   namespace isolation approach, TUN device setup, and netlink interface configuration
   code.
+- [Xray-core](https://github.com/XTLS/Xray-core) by Project X (XTLS) — the reference
+  implementation for the VMess / VLESS / Trojan / Shadowsocks servers used to validate
+  every client data path against a real, third-party server (`tests/xray_interop.rs`).
+- [sing-box](https://github.com/SagerNet/sing-box) by nekohasekai — the reference
+  implementation for the Hysteria / Hysteria2 / TUIC servers, exercised the same way.

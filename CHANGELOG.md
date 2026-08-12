@@ -91,6 +91,13 @@
   0 FAIL / 1 SKIP (no live vless nodes in the pool at run time). See TESTING.md
 
 ### Changed
+- Shadowsocks AEAD relay (`proxy/shadowsocks.rs`): key schedules are computed
+  once per connection (`AeadCipher` wrapper) and each frame is built/decoded
+  into reused buffers (`encrypt_to`/`decrypt_to`), removing per-chunk key
+  expansion and per-chunk Vec allocations from `poll_write`/`poll_read`
+- `chain.rs` `live_proxy_refs`: the threshold-disabled path now pre-sizes its
+  result Vec, matching the threshold path (allocation-free when all proxies
+  pass the validity filter)
 - `proxy/hysteria2.rs`: full protocol rewrite for real-server interop — mandatory
   auth stream (`POST /auth`, `Hysteria-Auth`, `Hysteria-CC-RX` → `:status: 233`), then
   `TCPRequest` (`[varint 0x401]` + addr + padding) on a fresh stream; `TCPResponse`
@@ -141,6 +148,41 @@
   `quinn::AsyncUdpSocket` (GSO/GRO-aware) plugged in via
   `Endpoint::new_with_abstract_socket`; unit-tested round trips plus a two-sided QUIC
   integration test (`test_hysteria_connect_obfs_xplus`)
+
+### Changed
+- **Real-server interop fixes** (verified against local Xray-core v26.3.27 and
+  sing-box v1.13.18 via `tests/xray_interop.rs`, which exercises every
+  protocol's full data path against the real implementations):
+  - **VMess AEAD**: fixed the KDF to Xray's nested-HMAC construction
+    (was a v2ray-style chain that real servers reject); fixed the data-chunk
+    nonce to `[u16 BE counter][iv[2..14]]` (Xray `GenerateChunkNonce`, not an
+    increment of `iv[..12]`); the masked length now includes the 16-byte GCM
+    tag; the stream parses the AEAD response header before data chunks.
+  - **VLESS**: the response header is no longer read eagerly in the handshake
+    (real servers send it lazily, which deadlocked); a wrapper stream consumes
+    `[version][addon]` on the first read instead, working with both eager
+    (mock) and lazy (Xray) servers.
+  - **TUIC v5**: auth token is now the RFC 5705 TLS exporter
+    (`export_keying_material(uuid, password)`) instead of the legacy HMAC
+    scheme; Connect command is `0x01` (was `0x08`); FQDN address type is
+    `0x00` (was `0x03`).
+  - **Shadowsocks**: accept the `chacha20-poly1305` share-link cipher alias.
+- **Matrix scripts**: `matrix_real.sh` now tests ALL ordered protocol pairs
+  (permutations) present in the pool — QUIC-as-later-hop pairs are negative
+  (must fail fast with no bypass); new `matrix_local.sh` runs the same
+  permutation matrix against the local Xray/sing-box lab.
+- **Chain-type enforcement of the QUIC-first rule**: self-routed protocols
+  (hysteria/hysteria2/tuic/wireguard) can only be the first hop.  Strict and
+  dynamic chains that place one later now fail loudly with a clear error
+  BEFORE any connection is attempted; random and round-robin selections draw
+  hops after the first exclusively from non-QUIC proxies.  A QUIC hop may opt
+  into the masq-to-masq stream-framing bridge with `?framing=stream`.
+- **`--gen-config` CLI flag**: prints the fully-commented example config
+  (chain modes, per-mode self-healing, the QUIC-first rule, `[ProxyList]`
+  format) to stdout; embedded from `proxychains.example.conf` at build time.
+- **Docs**: README documents per-chain-mode self-healing and the QUIC-first
+  rule, and credits the real implementations tested against (Xray-core by
+  Project X, sing-box by nekohasekai) in Acknowledgements.
 
 ## [0.1.5] — prior release
 
